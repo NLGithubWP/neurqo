@@ -62,6 +62,11 @@ DATASET_TIMEOUT_CAP_MS = {
     "JOB": 60_000,
     "STACK": 60_000,
     "TPCH": 60_000,
+    "STATS": 60_000,
+    "STATS_ONLINE": 60_000,
+    "JOB_ONLINE": 60_000,
+    "STACK_ONLINE": 60_000,
+    "STACK_ONLINE2": 60_000,
 }
 REQUIRED_ACTION_PARAMETERS = {
     "sched_alpha",

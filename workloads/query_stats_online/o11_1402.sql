@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, badges as b, users as u WHERE u.Id = c.UserId AND c.UserId = b.UserId AND b.Date>='2011-10-05 12:36:54'::timestamp AND b.Date<='2012-02-17 16:45:19'::timestamp AND c.CreationDate>='2014-07-30 04:44:58'::timestamp AND u.UpVotes>=0;

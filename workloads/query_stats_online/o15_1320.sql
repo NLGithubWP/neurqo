@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u WHERE ph.PostId = p.Id AND p.OwnerUserId = u.Id AND p.CreationDate>='2011-11-11 23:55:55'::timestamp AND p.CreationDate<='2012-02-22 03:39:38'::timestamp AND ph.CreationDate<='2010-12-31 23:30:55'::timestamp AND u.Reputation>=1 AND u.Reputation<=1 AND u.Views>=7;

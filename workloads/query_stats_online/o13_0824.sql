@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM posts as p, postLinks as pl, postHistory as ph WHERE p.Id = pl.PostId AND pl.PostId = ph.PostId AND p.CreationDate>='2013-06-18 02:25:18'::timestamp AND p.FavoriteCount<=1 AND ph.CreationDate>='2012-09-08 07:32:08'::timestamp;

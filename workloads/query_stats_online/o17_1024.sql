@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM votes as v, posts as p, users as u WHERE v.UserId = p.OwnerUserId AND p.OwnerUserId = u.Id AND p.CommentCount>=0 AND p.CommentCount<=3 AND u.CreationDate>='2010-10-28 03:53:37'::timestamp AND u.CreationDate<='2014-05-08 04:00:52'::timestamp;

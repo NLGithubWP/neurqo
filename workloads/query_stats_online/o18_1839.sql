@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM votes as v, badges as b, users as u WHERE u.Id = v.UserId AND v.UserId = b.UserId AND u.DownVotes=4 AND v.BountyAmount>=50 AND v.BountyAmount<=50 AND v.CreationDate<='2010-09-14 23:25:39'::timestamp;

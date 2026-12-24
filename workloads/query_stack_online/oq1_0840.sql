@@ -1,0 +1,1 @@
+SELECT count(*) FROM tag AS t, site AS s, question AS q, tag_question AS tq WHERE s.site_name = 'coffee' AND t.name = 'us7356606' AND t.site_id = s.site_id AND q.site_id = s.site_id AND tq.site_id = s.site_id AND tq.question_id = q.id AND tq.tag_id = t.id;

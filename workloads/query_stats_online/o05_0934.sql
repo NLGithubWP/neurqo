@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM badges as b, posts as p WHERE b.UserId = p.OwnerUserId AND b.Date<='2010-07-23 00:46:19'::timestamp AND p.AnswerCount>=0 AND p.AnswerCount<=0 AND p.CommentCount>=0 AND p.CommentCount<=0 AND p.ViewCount>=186 AND p.ViewCount<=215;

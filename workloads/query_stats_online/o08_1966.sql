@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, users as u WHERE c.UserId = u.Id AND u.Id = p.OwnerUserId AND c.CreationDate>='2010-10-31 18:58:46'::timestamp AND c.CreationDate<='2014-06-28 09:26:33'::timestamp AND p.CommentCount>=0 AND p.CommentCount<=6 AND p.FavoriteCount>=1 AND p.FavoriteCount<=3 AND p.ViewCount>=15 AND p.ViewCount<=5378;

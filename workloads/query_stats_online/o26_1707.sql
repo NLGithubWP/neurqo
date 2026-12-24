@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, postLinks as pl, postHistory as ph, votes as v WHERE pl.PostId = c.PostId AND c.PostId = ph.PostId AND ph.PostId = v.PostId AND ph.CreationDate>='2013-05-01 02:38:53'::timestamp AND ph.CreationDate<='2014-07-11 11:57:03'::timestamp AND v.BountyAmount<=50;

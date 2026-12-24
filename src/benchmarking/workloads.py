@@ -27,6 +27,14 @@ WORKLOAD_DATABASES = {
     "JOB": "imdb_ori",
     "STACK": "so",
     "TPCH": "tpch",
+    # TKDE exploration: STATS-CEB (results/training/enhanced_workload_explore).
+    "STATS": "enhanced_stats",
+    # TKDE online-training stream: generated STATS queries on the same database.
+    "STATS_ONLINE": "enhanced_stats",
+    "JOB_ONLINE": "imdb_ori",
+    "STACK_ONLINE": "so",
+    # STACK stream with the benchmark's own parameter distribution (5-action study).
+    "STACK_ONLINE2": "so",
 }
 
 MAX_QUERY_TIMEOUT_S = 360.0
@@ -35,12 +43,23 @@ SPLIT_PROTOCOLS = {
     "JOB": ("base_query", "leave_one_out", "random"),
     "STACK": ("base_query", "leave_one_out", "random"),
     "TPCH": ("random",),
+    "STATS": ("base_query", "leave_one_out", "random"),
+    # The online stream has no train/test folds; its order lives in the manifest.
+    "STATS_ONLINE": (),
+    "JOB_ONLINE": (),
+    "STACK_ONLINE": (),
+    "STACK_ONLINE2": (),
 }
 
 QUERY_DIRECTORIES = {
     "JOB": "query_job",
     "STACK": "query_stack",
     "TPCH": "query_tpch",
+    "STATS": "query_stats",
+    "STATS_ONLINE": "query_stats_online",
+    "JOB_ONLINE": "query_job_online",
+    "STACK_ONLINE": "query_stack_online",
+    "STACK_ONLINE2": "query_stack_online2",
 }
 
 
@@ -81,6 +100,9 @@ def split_folds(workload: str, protocol: str) -> Dict[str, Dict[str, List[str]]]
 
 def workload_query_ids(workload: str) -> List[str]:
     workload = workload.upper()
+    if not SPLIT_PROTOCOLS[workload]:
+        manifest = ROOT / "workloads" / QUERY_DIRECTORIES[workload] / "manifest.json"
+        return sorted(json.loads(manifest.read_text())["queries"], key=natural_key)
     query_ids = set()
     for protocol in SPLIT_PROTOCOLS[workload]:
         for split in split_folds(workload, protocol).values():

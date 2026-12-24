@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, votes as v, users as u WHERE u.Id = p.OwnerUserId AND p.Id = ph.PostId AND p.Id = v.PostId AND p.CommentCount>=14 AND p.ViewCount>=3304 AND ph.CreationDate>='2014-08-18 10:33:27'::timestamp AND u.CreationDate>='2014-09-07 22:09:42'::timestamp AND u.UpVotes>=4 AND u.Views>=2 AND u.Views<=2 AND v.VoteTypeId=2;

@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, postLinks as pl, votes as v WHERE p.Id = c.PostId AND c.PostId = pl.PostId AND pl.PostId = v.PostId AND c.CreationDate>='2012-01-03 17:53:42'::timestamp AND p.CommentCount<=6 AND p.Score>=1 AND v.CreationDate<='2014-05-02 00:00:00'::timestamp AND v.VoteTypeId=2;

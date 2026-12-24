@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, postHistory as ph, votes as v, users as u WHERE u.Id = c.UserId AND c.UserId = p.OwnerUserId AND p.OwnerUserId = ph.UserId AND ph.UserId = v.UserId AND c.Score=0 AND p.AnswerCount>=0 AND p.AnswerCount<=0 AND p.CommentCount>=9 AND p.FavoriteCount<=0 AND p.Score<=0 AND ph.PostHistoryTypeId=1 AND u.DownVotes>=0 AND v.BountyAmount<=5;

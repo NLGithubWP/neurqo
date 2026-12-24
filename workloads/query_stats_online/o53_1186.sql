@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u, badges as b WHERE b.UserId = u.Id AND p.OwnerUserId = u.Id AND ph.UserId = u.Id AND b.Date>='2011-04-27 04:15:11'::timestamp AND p.ViewCount>=40 AND p.ViewCount<=47763 AND ph.PostHistoryTypeId=5 AND u.Reputation>=11 AND u.Reputation<=256;

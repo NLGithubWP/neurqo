@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM votes as v, posts as p, badges as b, users as u WHERE p.Id = v.PostId AND u.Id = p.OwnerUserId AND u.Id = b.UserId AND p.FavoriteCount>=1 AND p.FavoriteCount<=10 AND p.PostTypeId=2 AND p.Score>=9 AND u.CreationDate>='2014-08-03 14:47:08'::timestamp AND u.DownVotes<=0 AND u.UpVotes>=0 AND v.CreationDate<='2011-02-18 07:28:12'::timestamp;

@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, votes as v, users as u, badges as b WHERE u.Id = ph.UserId AND u.Id = v.UserId AND u.Id = b.UserId AND b.Date>='2011-12-31 04:16:59'::timestamp AND b.Date<='2013-08-31 01:57:43'::timestamp AND u.CreationDate<='2014-05-04 20:38:06'::timestamp AND u.DownVotes>=0 AND u.UpVotes>=0 AND u.UpVotes<=4 AND u.Views=1;

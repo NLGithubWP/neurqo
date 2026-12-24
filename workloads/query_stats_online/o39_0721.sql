@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM tags as t, posts as p, users as u, votes as v, badges as b WHERE p.Id = t.ExcerptPostId AND u.Id = v.UserId AND u.Id = b.UserId AND u.Id = p.OwnerUserId AND b.Date<='2010-07-25 03:11:54'::timestamp AND u.CreationDate<='2010-07-22 18:14:31'::timestamp AND u.UpVotes>=28 AND u.Views>=1 AND u.Views<=3 AND v.BountyAmount>=50 AND v.BountyAmount<=100;

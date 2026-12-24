@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, postHistory as ph WHERE p.Id = c.PostId AND p.Id = ph.PostId AND c.CreationDate>='2012-04-15 16:58:13'::timestamp AND c.CreationDate<='2013-12-25 15:24:58'::timestamp AND p.CommentCount>=0 AND p.CommentCount<=3;

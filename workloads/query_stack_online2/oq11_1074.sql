@@ -1,0 +1,1 @@
+SELECT count(*) FROM tag AS t, site AS s, question AS q, tag_question AS tq WHERE t.site_id = s.site_id AND q.site_id = s.site_id AND tq.site_id = s.site_id AND tq.question_id = q.id AND tq.tag_id = t.id AND s.site_name IN ('stackoverflow', 'askubuntu') AND t.name IN ('google-oauth', 'angularjs-directive', 'random-variables') AND q.score >= 10 AND q.score <= 1000;

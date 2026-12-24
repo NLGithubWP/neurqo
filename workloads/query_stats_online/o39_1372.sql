@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM tags as t, posts as p, users as u, votes as v, badges as b WHERE u.Id = b.UserId AND u.Id = p.OwnerUserId AND u.Id = v.UserId AND p.Id = t.ExcerptPostId AND b.Date<='2014-01-05 04:21:46'::timestamp AND p.CommentCount>=0 AND p.CommentCount<=4;

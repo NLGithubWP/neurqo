@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, users as u WHERE u.Id = p.OwnerUserId AND c.UserId = u.Id AND c.Score=3 AND p.AnswerCount<=2 AND p.CommentCount>=0 AND p.CommentCount<=2 AND p.FavoriteCount<=1 AND u.Reputation>=16;

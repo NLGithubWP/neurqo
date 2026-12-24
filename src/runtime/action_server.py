@@ -86,7 +86,12 @@ from optimization.action_vocabulary import (
 )
 from optimization.decomposition_eligibility import workload_supports_decomposition
 from optimization.query_compatibility import querysplit_compatible
-from optimization.state import runtime_relation_plan
+from optimization.state import (
+    TEMP_RELATION_SIZE_VARIANTS,
+    mark_compact_join_children,
+    runtime_relation_plan,
+    temp_relation_plan,
+)
 
 PLAN_NODE_NAME_TO_EXPLAIN = {
     "Agg": "Aggregate",
@@ -180,6 +185,7 @@ def _normalize_plan_json(plan: Any) -> Any:
     children = plan.get("children") or []
     if isinstance(children, list) and children:
         out["Plans"] = [_normalize_plan_json(child) for child in children]
+        mark_compact_join_children(out["Node Type"], children, out["Plans"])
     return out
 
 
@@ -335,6 +341,7 @@ class HierarchicalPolicyController:
         self._sched_trained = False
         self.state_ablation = "none"
         self.checkpoint_metadata: dict[str, Any] = {}
+        self.predicate_head_scales: dict[str, float] = {}
         self._query_graph_cache: dict[str, Any] = {}
         self._plan_tree_cache: dict[str, Any] = {}
         # Structured encodings are pure functions of a fixed checkpoint and
@@ -399,10 +406,11 @@ class HierarchicalPolicyController:
             traceback.print_exc()
             return
         torch.set_num_threads(self.torch_threads)
-        try:
-            torch.set_num_interop_threads(1)
-        except RuntimeError:
-            pass
+        if torch.get_num_interop_threads() != 1:
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
 
         if self.model_method != "standardmdp_rl":
             log(
@@ -410,8 +418,6 @@ class HierarchicalPolicyController:
                 "the NeurQO runtime requires standardmdp_rl"
             )
             return
-        model = HierarchicalActorCritic(hidden=self.model_hidden)
-
         device = torch.device(
             self.device_name
             if self.device_name != "auto"
@@ -447,6 +453,11 @@ class HierarchicalPolicyController:
         if not isinstance(state_dict, dict):
             raise TypeError(f"unsupported checkpoint payload in {path}")
 
+        model = HierarchicalActorCritic(
+            hidden=self.model_hidden,
+            enhanced_variant=metadata.get("enhanced_variant"),
+        )
+
         state_dict, migrated_tensors = (
             policy.migrate_action_space_checkpoint_tensors(model, state_dict)
         )
@@ -464,6 +475,12 @@ class HierarchicalPolicyController:
                 f"missing={missing} unexpected={unexpected}"
             )
 
+        if model.encoder.predicate_mode:
+            try:
+                import pglast  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError("install the predicate-distribution extra for this checkpoint") from exc
+
         trained_heads = {
             canonical_phase(head) for head in (metadata.get("trained_heads") or [])
         }
@@ -480,6 +497,13 @@ class HierarchicalPolicyController:
                 f"unknown checkpoint state ablation {self.state_ablation!r}"
             )
         self.checkpoint_metadata = dict(metadata)
+        self.predicate_head_scales = {
+            str(head): float(weight)
+            for head, weight in metadata.get("predicate_head_scales", {}).items()
+        }
+        if not all(head in {"dec", "enum"} and 0.0 <= weight <= 1.0
+                   for head, weight in self.predicate_head_scales.items()):
+            raise ValueError("predicate head scales must be in [0, 1] for Dec/Enum")
         if self.policy_version is None:
             self.policy_version = str(
                 metadata.get("policy_version")
@@ -565,9 +589,16 @@ class HierarchicalPolicyController:
         plan_tree = self._plan_tree_cache.get(cache_key)
         if plan_tree is None:
             try:
+                options = (
+                    {"include_adapt_stats": True}
+                    if getattr(getattr(self, "_model", None), "enhanced_variant", None)
+                    in {"adapt_stats", "batched_adapt", "adapt_ajoin_stats", "adapt_enable_ajoin_stats"}
+                    else {}
+                )
                 plan_tree = transfer.plan_to_tree(
                     plan_json,
                     catalog=self._catalog,
+                    **options,
                 )
                 if getattr(self, "state_ablation", "none") == "no_plan_topology":
                     plan_tree = transfer.flatten_plan_tree_topology(plan_tree)
@@ -590,10 +621,17 @@ class HierarchicalPolicyController:
                 or state.get("plan")
                 or runtime_relation_plan(state)
             )
+        elif (
+            getattr(getattr(self, "_model", None), "enhanced_variant", None)
+            in TEMP_RELATION_SIZE_VARIANTS
+        ):
+            plan_json = temp_relation_plan(state)
         if not sql or self._catalog is None:
             ctx_dim = transfer.DEC_CTX_DIM if level == "dec" else 0
             return transfer.empty_structured_state(level=level, ctx_dim=ctx_dim)
 
+        encoder = getattr(getattr(self, "_model", None), "encoder", None)
+        mode = getattr(encoder, "predicate_mode", None)
         cache_key = hashlib.sha256(
             json.dumps(
                 {"sql": sql, "plan": plan_json},
@@ -606,8 +644,9 @@ class HierarchicalPolicyController:
         if qgraph is None:
             try:
                 graph = transfer.parse_query_graph(sql)
+                options = {"include_predicate_distribution": True} if mode else {}
                 qgraph, _stats = transfer.build_transfer_graph_state(
-                    sql, graph, self._catalog, plan_json=plan_json
+                    sql, graph, self._catalog, plan_json=plan_json, **options
                 )
                 if (
                     getattr(self, "state_ablation", "none")
@@ -810,8 +849,10 @@ class HierarchicalPolicyController:
             metadata["dec_apply_probability"] = float(dist.probs[1].item())
         return action, metadata
 
-    def _encode(self, structured_state):
+    def _encode(self, structured_state, *, use_predicates=True):
         cache_key = getattr(structured_state, "cache_key", None)
+        if not use_predicates and cache_key is not None:
+            cache_key = ("without_predicates", cache_key)
         if cache_key is not None:
             try:
                 cached = self._encoded_state_cache.get(cache_key)
@@ -834,21 +875,26 @@ class HierarchicalPolicyController:
                     plan_embedding = encoder.plan_encoder.encode_tree(
                         structured_state.current_plan,
                         self._device,
+                        encoder._feature_weights("adapt"),
                     )
                     self._cache_shared_embedding(shared_key, plan_embedding)
-                ctx = structured_state.tensor(
-                    "ctx", structured_state.ctx, self._device
-                )
-                encoded = encoder.adapt_trunk(
-                    self._torch.cat([plan_embedding, ctx], dim=0)
+                encoded = encoder.adapt_representation(
+                    plan_embedding, structured_state, self._device,
                 )
             elif can_reuse_shared and level in {"dec", "enum"}:
-                shared_key = ("graph", id(structured_state.query_graph))
+                stage = level if level in encoder.feature_gates else None
+                shared_key = (
+                    "graph", stage, id(structured_state.query_graph),
+                    use_predicates,
+                )
                 graph_embedding = self._shared_embedding_cache.get(shared_key)
                 if graph_embedding is None:
+                    options = {"use_predicates": False} if not use_predicates else {}
                     graph_embedding = encoder.graph_encoder(
                         structured_state.query_graph,
                         self._device,
+                        encoder._feature_weights(level),
+                        **options,
                     )
                     self._cache_shared_embedding(shared_key, graph_embedding)
                 if level == "dec":
@@ -878,6 +924,19 @@ class HierarchicalPolicyController:
             )
         self._shared_embedding_cache[key] = embedding
 
+    def _query_logits(self, phase, state):
+        actor = getattr(self._model, f"{phase}_actor")
+        scale = getattr(self, "predicate_head_scales", {}).get(phase, 1.0)
+        if scale == 1.0:
+            encoded = self._encode(state)
+            return actor(encoded), encoded
+        base = self._encode(state, use_predicates=False)
+        original = actor(base)
+        if scale == 0.0:
+            return original, base
+        enhanced = actor(self._encode(state))
+        return original + scale * (enhanced - original), base
+
     def _predict_hrl(self, state: dict[str, Any]) -> dict[str, Any]:
         hrl = self._hrl
         model = self._model
@@ -897,8 +956,7 @@ class HierarchicalPolicyController:
                 mask, DEC_PHASE, self.action_ablation
             ).tolist()
             with self._torch.no_grad():
-                encoded = self._encode(structured_state)
-                logits = model.dec_actor(encoded)
+                logits, encoded = self._query_logits("dec", structured_state)
                 predicted_value = float(model.dec_critic(encoded).squeeze().item())
                 dec_idx, policy_meta = self._masked_action(
                     logits, mask, DEC_PHASE, state
@@ -929,7 +987,10 @@ class HierarchicalPolicyController:
                     mask, SCHED_PHASE, self.action_ablation
                 ).tolist()
                 with self._torch.no_grad():
-                    encoded = self._encode(structured_state)
+                    if getattr(getattr(model, "encoder", None), "predicate_mode", None):
+                        encoded = self._encode(structured_state, use_predicates=False)
+                    else:
+                        encoded = self._encode(structured_state)
                     sched_encoded = model.sched_features(encoded)
                     logits = model.sched_actor(sched_encoded)
                     predicted_value = float(
@@ -971,8 +1032,7 @@ class HierarchicalPolicyController:
                 mask, ENUM_PHASE, self.action_ablation
             ).tolist()
             with self._torch.no_grad():
-                encoded = self._encode(structured_state)
-                logits = model.enum_actor(encoded)
+                logits, encoded = self._query_logits("enum", structured_state)
                 predicted_value = float(
                     model.enum_critic(encoded).squeeze().item()
                 )
@@ -1010,7 +1070,15 @@ class HierarchicalPolicyController:
             ).tolist()
             with self._torch.no_grad():
                 encoded = self._encode(structured_state)
-                logits = model.adapt_actor(encoded)
+                if getattr(model, "enhanced_variant", None) in {
+                    "adapt_ajoin_stats", "adapt_enable_ajoin_stats",
+                }:
+                    logits, adapt_mask = model.adapt_logits(
+                        encoded, structured_state, mask, self._device,
+                    )
+                    mask = adapt_mask.tolist()
+                else:
+                    logits = model.adapt_actor(encoded)
                 predicted_value = float(model.adapt_critic(encoded).squeeze().item())
                 adapt_idx, policy_meta = self._masked_action(
                     logits, mask, ADAPT_PHASE, state

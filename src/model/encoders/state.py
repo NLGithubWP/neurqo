@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -13,12 +14,34 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from optimization.state import mark_compact_join_children
+
 from .query_graph import (
     GRAPH_EMB_DIM,
     CatalogInfo,
     JoinGraph,
     parse_subquery_graph,
 )
+from . import predicate_distribution as pred_dist
+from .join_fanout import JOIN_FANOUT_DIM, join_fanout_features
+
+# Correlated-skew gate: an edge's key class must carry heavy hitters whose
+# shared mass exceeds the uniform k-way join estimate by > e^0.5 (feature
+# index 8 is that log-gap / 10).  JOB/STACK edges never pass it.
+JOIN_SKEW_GAP_INDEX = 8
+JOIN_SKEW_GATE = 0.05
+# Exploration-only ablation (unset = all features): comma-separated join-fanout
+# feature indices that the skew modules may see. The gate still uses the true
+# skew gap, so an ablated model is active on exactly the same edges/queries.
+_SKEW_FEATURE_KEEP = os.environ.get("NEURQO_ENHANCED_SKEW_FEATURES", "").strip()
+
+
+def _ablate_skew_features(feat: torch.Tensor) -> torch.Tensor:
+    if not _SKEW_FEATURE_KEEP:
+        return feat
+    mask = feat.new_zeros(feat.shape[-1])
+    mask[[int(i) for i in _SKEW_FEATURE_KEEP.split(",") if i.strip()]] = 1.0
+    return feat * mask
 
 # ── Dimensions / IDs ────────────────────────────────────────────────────────
 
@@ -28,6 +51,7 @@ JOIN_EDGE_FEAT_DIM = 2
 TABLE_JOIN_EDGE_FEAT_DIM = 1
 PLAN_NODE_FEAT_DIM = 10
 PLAN_EMB_DIM = 64
+ADAPT_STATS_DIM = 15
 DEC_CTX_DIM = 2
 ADAPT_ENUM_ACTIONS = ("native", "top1", "top5", "top10")
 ADAPT_CTX_DIM = DEC_CTX_DIM + 1 + len(ADAPT_ENUM_ACTIONS)
@@ -79,6 +103,9 @@ PLAN_OP_TYPES = [
     "other",
 ]
 PLAN_OTHER_IDX = PLAN_OP_TYPES.index("other")
+PLAN_JOIN_IDS = frozenset(
+    PLAN_OP_TYPES.index(op) for op in ("hash_join", "nested_loop", "merge_join")
+)
 
 PLAN_NODE_NAME_TO_EXPLAIN = {
     "Agg": "Aggregate",
@@ -138,6 +165,8 @@ class PlanTree:
     node_numeric_feat: np.ndarray
     children: Tuple["PlanTree", ...]
     is_sentinel: bool = False
+    join_children: tuple[int, int] | None = None
+    adapt_stats: np.ndarray | None = field(default=None, repr=False, compare=False)
     _tensor_cache: Dict[Tuple[str, str], torch.Tensor] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -168,6 +197,10 @@ class QueryGraphState:
     join_edge_features: np.ndarray
     table_join_edges: np.ndarray
     table_join_edge_features: np.ndarray
+    predicate_summary: np.ndarray | None = None
+    predicate_tokens: np.ndarray | None = None
+    predicate_owners: np.ndarray | None = None
+    join_skew_features: np.ndarray | None = None
     _tensor_cache: Dict[Tuple[str, str, str], torch.Tensor] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -242,6 +275,9 @@ def remove_query_graph_topology(graph: QueryGraphState) -> QueryGraphState:
         table_node_features=graph.table_node_features,
         column_node_features=graph.column_node_features,
         membership_edges=graph.membership_edges,
+        predicate_summary=graph.predicate_summary,
+        predicate_tokens=graph.predicate_tokens,
+        predicate_owners=graph.predicate_owners,
         join_edges=np.zeros((0, 2), dtype=np.int64),
         join_edge_features=np.zeros((0, JOIN_EDGE_FEAT_DIM), dtype=np.float32),
         table_join_edges=np.zeros((0, 2), dtype=np.int64),
@@ -325,6 +361,7 @@ def normalize_db_plan_json(plan: Any) -> Any:
     children = plan.get("children") or []
     if isinstance(children, list) and children:
         out["Plans"] = [normalize_db_plan_json(child) for child in children]
+        mark_compact_join_children(out["Node Type"], children, out["Plans"])
     return out
 
 
@@ -754,6 +791,8 @@ def build_transfer_graph_state(
     graph: JoinGraph,
     catalog: CatalogInfo,
     plan_json: Optional[dict] = None,
+    *,
+    include_predicate_distribution: bool = False,
 ) -> Tuple[QueryGraphState, GraphStats]:
     aliases = graph.alias_list()
     if not aliases:
@@ -764,6 +803,10 @@ def build_transfer_graph_state(
     plan_rel_stats = _extract_plan_relation_stats(plan_json)
     filter_info = _extract_local_filter_info(sql, aliases)
     all_refs = _extract_alias_column_refs(sql, aliases)
+    predicates = (
+        pred_dist.predicates(sql, graph.aliases, catalog)
+        if include_predicate_distribution else {}
+    )
 
     join_cols: Dict[str, set] = {a: set() for a in aliases}
     filter_cols: Dict[str, set] = {
@@ -876,9 +919,14 @@ def build_transfer_graph_state(
 
     join_edges: List[Tuple[int, int]] = []
     join_edge_feat: List[np.ndarray] = []
+    join_skew_rows: List[np.ndarray] = []
     table_pair_counts: Dict[Tuple[int, int], int] = {}
+    try:
+        fanout = join_fanout_features(graph.edges, graph.aliases, catalog)
+    except Exception:
+        fanout = np.zeros((len(graph.edges), JOIN_FANOUT_DIM), dtype=np.float32)
 
-    for la, ra, lc, rc in graph.edges:
+    for edge_index, (la, ra, lc, rc) in enumerate(graph.edges):
         lkey = (la, lc.lower())
         rkey = (ra, rc.lower())
         if lkey not in column_lookup or rkey not in column_lookup:
@@ -886,6 +934,7 @@ def build_transfer_graph_state(
         li = column_lookup[lkey]
         ri = column_lookup[rkey]
         join_edges.append((li, ri))
+        join_skew_rows.append(fanout[edge_index])
         lt = graph.aliases.get(la, la)
         rt = graph.aliases.get(ra, ra)
         l_is_fk = catalog.is_fk(lt, lc)
@@ -934,10 +983,37 @@ def build_transfer_graph_state(
         star_score=star_score,
     )
 
+    summaries, tokens, owners = [], [], []
+    for (alias, col), clauses in sorted(predicates.items()):
+        table = graph.aliases[alias]
+        family = _type_family_id(catalog.col_data_type(table, col))
+        bounds = _parse_histogram_bounds(catalog.col_histogram_bounds(table, col), family)
+        vals = _parse_pg_array_items(catalog.col_most_common_values(table, col))
+        freqs = catalog.col_most_common_freqs(table, col)
+        ndv = catalog.col_n_distinct(table, col)
+        if ndv < 0:
+            ndv = abs(ndv) * catalog.table_row_count(table)
+        summary, token = pred_dist.encode_column(
+            clauses, bounds, vals, freqs, catalog.col_null_frac(table, col), ndv,
+            numeric={
+                TYPE_FAMILY_IDS["numeric"]: "number",
+                TYPE_FAMILY_IDS["date"]: "date",
+            }.get(family),
+        )
+        if summary[-1]:
+            summaries.append(summary)
+            tokens.append(token)
+            owners.append(alias_idx[alias])
     qgraph = QueryGraphState(
         table_node_features=table_feat,
         column_node_features=np.vstack(column_rows).astype(np.float32),
         membership_edges=np.asarray(membership_edges, dtype=np.int64),
+        predicate_summary=np.stack(summaries) if summaries else None,
+        predicate_tokens=np.stack(tokens) if tokens else None,
+        predicate_owners=np.asarray(owners, dtype=np.int64) if owners else None,
+        join_skew_features=(
+            np.vstack(join_skew_rows).astype(np.float32) if join_skew_rows else None
+        ),
         join_edges=(
             np.asarray(join_edges, dtype=np.int64)
             if join_edges
@@ -999,7 +1075,10 @@ def _tree_max_depth(node: dict, depth: int = 0) -> int:
 
 
 def plan_to_tree(
-    plan_json: Optional[dict], catalog: Optional[CatalogInfo] = None
+    plan_json: Optional[dict],
+    catalog: Optional[CatalogInfo] = None,
+    *,
+    include_adapt_stats: bool = False,
 ) -> PlanTree:
     if plan_json is None:
         return empty_plan_tree()
@@ -1015,7 +1094,16 @@ def plan_to_tree(
         return float(catalog.table_row_count(rel))
 
     def build(node: dict, depth: int = 0) -> PlanTree:
-        children = tuple(build(child, depth + 1) for child in node.get("Plans", []))
+        child_plans = [child for child in node.get("Plans", []) if isinstance(child, dict)]
+        children = tuple(build(child, depth + 1) for child in child_plans)
+        op_type_id = classify_plan_op(node.get("Node Type", ""))
+        roles = [child.get("Parent Relationship") for child in child_plans]
+        join_children = (
+            (roles.index("Outer"), roles.index("Inner"))
+            if op_type_id in PLAN_JOIN_IDS
+            and roles.count("Outer") == roles.count("Inner") == 1
+            else None
+        )
         plan_rows = float(node.get("Plan Rows", 0))
         rel_rows = base_rel_rows(node)
         scan_sel_est = min(plan_rows / max(rel_rows, 1.0), 1.0) if rel_rows > 0 else 0.0
@@ -1032,13 +1120,57 @@ def plan_to_tree(
         feat[8] = 1.0 if node.get("Index Cond") else 0.0
         feat[9] = 1.0 if node.get("Recheck Cond") else 0.0
         return PlanTree(
-            op_type_id=classify_plan_op(node.get("Node Type", "")),
+            op_type_id=op_type_id,
             node_numeric_feat=feat,
             children=children,
             is_sentinel=False,
+            join_children=join_children,
         )
 
-    return build(root)
+    tree = build(root)
+    if include_adapt_stats:
+        tree.adapt_stats = plan_adapt_stats(root, tree)
+    return tree
+
+
+def plan_adapt_stats(root: dict, tree: PlanTree) -> np.ndarray:
+    """Summarize estimated work and join-input asymmetry, without runtime labels."""
+    stats = np.zeros(ADAPT_STATS_DIM, dtype=np.float32)
+
+    def log_scale(value):
+        return np.log1p(max(float(value or 0), 0)) / 15.0
+
+    stats[:3] = [log_scale(root.get(key)) for key in (
+        "Total Cost", "Startup Cost", "Plan Rows"
+    )]
+    pending = [tree]
+    joins = hashes = scans = nodes = 0
+    while pending:
+        node = pending.pop()
+        pending.extend(node.children)
+        nodes += 1
+        op = PLAN_OP_TYPES[node.op_type_id]
+        feat = node.node_numeric_feat
+        if op in {"seq_scan", "index_scan", "bitmap_scan"}:
+            scans += 1
+            stats[6] = max(stats[6], feat[1])
+        if node.op_type_id in PLAN_JOIN_IDS:
+            joins += 1
+            stats[7] = max(stats[7], feat[1])
+        if op == "hash_join":
+            hashes += 1
+        if node.join_children is not None:
+            outer, inner = (node.children[i].node_numeric_feat for i in node.join_children)
+            stats[8] = max(stats[8], outer[1])
+            stats[9] = max(stats[9], inner[1])
+            stats[10] = max(stats[10], outer[1] - inner[1])
+            stats[11] = max(stats[11], inner[1] - outer[1])
+            stats[12] = max(stats[12], outer[0] - inner[0])
+            stats[13] = max(stats[13], inner[0] - outer[0])
+            if op == "hash_join":
+                stats[14] = max(stats[14], inner[1] + inner[4] * (10.0 / 15.0))
+    stats[3:6] = [log_scale(count) for count in (joins, hashes, scans)]
+    return stats
 
 
 class TableFeatureEncoder(nn.Module):
@@ -1077,7 +1209,9 @@ class ColumnFeatureEncoder(nn.Module):
             nn.ReLU(),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, weights: torch.Tensor | None = None
+    ) -> torch.Tensor:
         type_ids = (
             x[:, COLUMN_IDX_TYPE_FAMILY]
             .long()
@@ -1114,6 +1248,8 @@ class ColumnFeatureEncoder(nn.Module):
             ],
             dim=1,
         )
+        if weights is not None:
+            scalar = scalar * weights[[1, 1, 0, 0, 2, 2] + [3] * 5 + [4] * 5]
         scalar_h = self.scalar_proj(scalar)
         cat_h = torch.cat(
             [
@@ -1123,6 +1259,8 @@ class ColumnFeatureEncoder(nn.Module):
             ],
             dim=1,
         )
+        if weights is not None:
+            cat_h = cat_h * weights[[0] * 14 + [2] * 6]
         return self.out(torch.cat([scalar_h, cat_h], dim=1))
 
 
@@ -1189,10 +1327,81 @@ def _aggregate_messages(
     return torch.cat([torch.stack(means, dim=0), torch.stack(maxes, dim=0)], dim=1)
 
 
-class HeteroGraphLayer(nn.Module):
-    def __init__(self, dim: int = GRAPH_EMB_DIM):
+def _aggregate_messages_tensor(
+    num_dst: int,
+    edges: torch.Tensor,
+    src_h: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    edge_h: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    dim = src_h.size(1)
+    if edges.numel() == 0 or num_dst == 0:
+        return src_h.new_zeros((num_dst, dim * 2))
+    messages = src_h.index_select(0, src_indices)
+    if edge_h is not None:
+        messages = messages + edge_h
+    counts = src_h.new_zeros(num_dst).index_add(
+        0, dst_indices, src_h.new_ones(dst_indices.size(0))
+    )
+    totals = src_h.new_zeros((num_dst, dim)).index_add(0, dst_indices, messages)
+    maxima = src_h.new_full((num_dst, dim), -torch.inf).scatter_reduce_(
+        0, dst_indices[:, None].expand_as(messages), messages, reduce="amax"
+    )
+    maxima = maxima.masked_fill(counts[:, None] == 0, 0.0)
+    return torch.cat([totals / counts.clamp_min(1)[:, None], maxima], dim=1)
+
+
+class JoinSkewEncoder(nn.Module):
+    """Gated residual for join edges whose key class has correlated skew."""
+
+    def __init__(self, out_dim: int = GRAPH_EMB_DIM):
         super().__init__()
+        # Do not advance the global RNG: the remaining parameters (and every
+        # later random draw) are then identical to the original encoder.
+        with torch.random.fork_rng(devices=[]):
+            self.net = nn.Sequential(
+                nn.Linear(JOIN_FANOUT_DIM, 32),
+                nn.SiLU(),
+                nn.Linear(32, out_dim, bias=False),
+            )
+        nn.init.zeros_(self.net[-1].weight)
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        gate = (feat[:, JOIN_SKEW_GAP_INDEX : JOIN_SKEW_GAP_INDEX + 1] > JOIN_SKEW_GATE)
+        return gate.to(feat.dtype) * self.net(_ablate_skew_features(feat))
+
+
+class QuerySkewSummary(nn.Module):
+    """Gated query-level residual from pooled join-skew statistics."""
+
+    def __init__(self, out_dim: int = GRAPH_EMB_DIM):
+        super().__init__()
+        with torch.random.fork_rng(devices=[]):
+            self.net = nn.Sequential(
+                nn.Linear(2 * JOIN_FANOUT_DIM, 32),
+                nn.SiLU(),
+                nn.Linear(32, out_dim, bias=False),
+            )
+        nn.init.zeros_(self.net[-1].weight)
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        gap = feat[:, JOIN_SKEW_GAP_INDEX]
+        if feat.numel() == 0 or not bool((gap > JOIN_SKEW_GATE).any()):
+            return feat.new_zeros(self.net[-1].out_features)
+        feat = _ablate_skew_features(feat)
+        pooled = torch.cat([feat.max(dim=0).values, feat.mean(dim=0)])
+        return self.net(pooled)
+
+
+class HeteroGraphLayer(nn.Module):
+    def __init__(
+        self, dim: int = GRAPH_EMB_DIM, *, batched: bool = False, join_skew: bool = False
+    ):
+        super().__init__()
+        self.batched = batched
         self.join_edge_encoder = JoinEdgeEncoder(dim)
+        self.join_skew_encoder = JoinSkewEncoder(dim) if join_skew else None
         self.table_join_edge_encoder = TableJoinEdgeEncoder(dim)
         self.table_update = nn.Sequential(
             nn.Linear(dim * 5, dim),
@@ -1232,8 +1441,9 @@ class HeteroGraphLayer(nn.Module):
             "table_join_edge_features", qgraph.table_join_edge_features, device
         )
 
+        aggregate = _aggregate_messages_tensor if self.batched else _aggregate_messages
         # column -> table
-        col_to_table = _aggregate_messages(
+        col_to_table = aggregate(
             table_h.size(0),
             mem_edges,
             column_h,
@@ -1243,18 +1453,26 @@ class HeteroGraphLayer(nn.Module):
         )
 
         # table -> column (each column belongs to exactly one table)
-        table_to_col_list: List[Optional[torch.Tensor]] = [None] * column_h.size(0)
-        if mem_edges.numel():
-            for eidx in range(mem_edges.size(0)):
-                t = int(mem_edges[eidx, 0].item())
-                c = int(mem_edges[eidx, 1].item())
-                msg = torch.cat([table_h[t], table_h[t]], dim=0)
-                table_to_col_list[c] = msg
-        zero_col_msg = torch.zeros(table_h.size(1) * 2, device=device)
-        table_to_col = torch.stack(
-            [msg if msg is not None else zero_col_msg for msg in table_to_col_list],
-            dim=0,
-        )
+        if self.batched:
+            owners = table_h.new_zeros(column_h.shape)
+            if mem_edges.numel():
+                owners = owners.index_copy(
+                    0, mem_edges[:, 1], table_h.index_select(0, mem_edges[:, 0])
+                )
+            table_to_col = torch.cat([owners, owners], dim=1)
+        else:
+            table_to_col_list: List[Optional[torch.Tensor]] = [None] * column_h.size(0)
+            if mem_edges.numel():
+                for eidx in range(mem_edges.size(0)):
+                    t = int(mem_edges[eidx, 0].item())
+                    c = int(mem_edges[eidx, 1].item())
+                    msg = torch.cat([table_h[t], table_h[t]], dim=0)
+                    table_to_col_list[c] = msg
+            zero_col_msg = torch.zeros(table_h.size(1) * 2, device=device)
+            table_to_col = torch.stack(
+                [msg if msg is not None else zero_col_msg for msg in table_to_col_list],
+                dim=0,
+            )
 
         # column <-> column join messages
         join_h = (
@@ -1262,9 +1480,17 @@ class HeteroGraphLayer(nn.Module):
             if join_feat.numel()
             else torch.zeros((0, table_h.size(1)), device=device)
         )
+        if (
+            self.join_skew_encoder is not None
+            and join_feat.numel()
+            and qgraph.join_skew_features is not None
+            and len(qgraph.join_skew_features) == join_feat.size(0)
+        ):
+            skew = qgraph.tensor("join_skew_features", qgraph.join_skew_features, device)
+            join_h = join_h + self.join_skew_encoder(skew)
         col_join = torch.zeros((column_h.size(0), column_h.size(1) * 2), device=device)
         if join_edges.numel():
-            col_join_fwd = _aggregate_messages(
+            col_join_fwd = aggregate(
                 column_h.size(0),
                 join_edges,
                 column_h,
@@ -1272,7 +1498,7 @@ class HeteroGraphLayer(nn.Module):
                 join_edges[:, 1],
                 join_h,
             )
-            col_join_rev = _aggregate_messages(
+            col_join_rev = aggregate(
                 column_h.size(0),
                 join_edges,
                 column_h,
@@ -1292,7 +1518,7 @@ class HeteroGraphLayer(nn.Module):
             (table_h.size(0), table_h.size(1) * 2), device=device
         )
         if table_join_edges.numel():
-            table_from_tables_fwd = _aggregate_messages(
+            table_from_tables_fwd = aggregate(
                 table_h.size(0),
                 table_join_edges,
                 table_h,
@@ -1300,7 +1526,7 @@ class HeteroGraphLayer(nn.Module):
                 table_join_edges[:, 1],
                 table_join_h,
             )
-            table_from_tables_rev = _aggregate_messages(
+            table_from_tables_rev = aggregate(
                 table_h.size(0),
                 table_join_edges,
                 table_h,
@@ -1320,12 +1546,28 @@ class HeteroGraphLayer(nn.Module):
 
 
 class HeteroQueryGraphEncoder(nn.Module):
-    def __init__(self, out_dim: int = GRAPH_EMB_DIM, n_layers: int = 2):
+    def __init__(
+        self, out_dim: int = GRAPH_EMB_DIM, n_layers: int = 2, *,
+        batched: bool = False, predicate_mode: str | None = None,
+        join_skew: bool = False, query_skew: bool = False,
+    ):
         super().__init__()
+        self.query_skew = QuerySkewSummary(out_dim) if query_skew else None
         self.table_encoder = TableFeatureEncoder(out_dim)
         self.column_encoder = ColumnFeatureEncoder(out_dim)
+        self.predicate_encoder = (
+            pred_dist.PredicateDistributionEncoder() if predicate_mode == "learned" else None
+        )
+        self.predicate_projection = None
+        if predicate_mode:
+            width = self.predicate_encoder.width if self.predicate_encoder else pred_dist.SUMMARY_DIM
+            self.predicate_projection = nn.Linear(width * 2, out_dim, bias=False)
+            nn.init.zeros_(self.predicate_projection.weight)
         self.layers = nn.ModuleList(
-            [HeteroGraphLayer(out_dim) for _ in range(n_layers)]
+            [
+                HeteroGraphLayer(out_dim, batched=batched, join_skew=join_skew)
+                for _ in range(n_layers)
+            ]
         )
         self.readout = nn.Sequential(
             nn.Linear(out_dim * 2, out_dim),
@@ -1333,21 +1575,47 @@ class HeteroQueryGraphEncoder(nn.Module):
             nn.ReLU(),
         )
 
-    def forward(self, qgraph: QueryGraphState, device: torch.device) -> torch.Tensor:
+    def forward(
+        self,
+        qgraph: QueryGraphState,
+        device: torch.device,
+        weights: torch.Tensor | None = None,
+        *,
+        use_predicates: bool = True,
+    ) -> torch.Tensor:
         table_x = qgraph.tensor(
             "table_node_features", qgraph.table_node_features, device
         )
         column_x = qgraph.tensor(
             "column_node_features", qgraph.column_node_features, device
         )
+        if weights is not None:
+            # Groups: schema, cardinality, predicates, numeric and categorical sketches.
+            table_x = table_x * weights[[1, 0, 0, 2, 0]]
         table_h = self.table_encoder(table_x)
-        column_h = self.column_encoder(column_x)
+        column_h = self.column_encoder(column_x, weights)
+        if use_predicates and self.predicate_projection is not None and qgraph.predicate_summary is not None:
+            summary = qgraph.tensor("predicate_summary", qgraph.predicate_summary, device)
+            evidence = summary
+            if self.predicate_encoder is not None:
+                tokens = qgraph.tensor("predicate_tokens", qgraph.predicate_tokens, device)
+                evidence = self.predicate_encoder(summary, tokens)
+            owners = qgraph.tensor("predicate_owners", qgraph.predicate_owners, device, torch.long)
+            pooled = _aggregate_messages_tensor(
+                table_h.size(0), owners, evidence,
+                torch.arange(owners.numel(), device=device), owners,
+            )
+            table_h = table_h + self.predicate_projection(pooled)
 
         for layer in self.layers:
             table_h, column_h = layer(table_h, column_h, qgraph, device)
 
         pooled = torch.cat([table_h.mean(dim=0), table_h.max(dim=0).values], dim=0)
-        return self.readout(pooled)
+        out = self.readout(pooled)
+        if self.query_skew is not None and qgraph.join_skew_features is not None:
+            skew = qgraph.tensor("join_skew_features", qgraph.join_skew_features, device)
+            out = out + self.query_skew(skew)
+        return out
 
 
 class PlanTreeEncoder(nn.Module):
@@ -1366,9 +1634,13 @@ class PlanTreeEncoder(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return x + self.ff(self.norm(x))
 
-    def __init__(self, out_dim: int = PLAN_EMB_DIM, op_dim: int = 12):
+    def __init__(
+        self, out_dim: int = PLAN_EMB_DIM, op_dim: int = 12, *,
+        role_aware: bool = False, batched: bool = False,
+    ):
         super().__init__()
         self.out_dim = out_dim
+        self.batched = batched
         self.op_embed = nn.Embedding(len(PLAN_OP_TYPES), op_dim)
         self.empty_embedding = nn.Parameter(torch.zeros(out_dim))
         self.node_base = nn.Linear(op_dim + PLAN_NODE_FEAT_DIM, out_dim)
@@ -1377,16 +1649,26 @@ class PlanTreeEncoder(nn.Module):
         self.child_max_proj = nn.Linear(out_dim, out_dim)
         self.norm = nn.LayerNorm(out_dim)
         self.block = self.ResidualBlock(out_dim)
+        self.role_proj = nn.Linear(out_dim, out_dim, bias=False) if role_aware else None
+        if self.role_proj is not None:
+            nn.init.zeros_(self.role_proj.weight)
 
-    def encode_tree(self, tree: PlanTree, device: torch.device) -> torch.Tensor:
+    def encode_tree(
+        self, tree: PlanTree, device: torch.device, weights: torch.Tensor | None = None
+    ) -> torch.Tensor:
         if tree is None or tree.is_sentinel:
             return self.empty_embedding.to(device)
+        if self.batched:
+            return self._encode_tree_batched(tree, device, weights)
 
         op_emb = self.op_embed(tree.op_tensor(device))
         feat = tree.feat_tensor(device)
+        if weights is not None:
+            op_emb = op_emb * weights[0]
+            feat = feat * weights[[1, 1, 1, 1, 1, 2, 2, 3, 3, 3]]
         node_base = self.node_base(torch.cat([op_emb, feat], dim=0))
 
-        child_embs = [self.encode_tree(child, device) for child in tree.children]
+        child_embs = [self.encode_tree(child, device, weights) for child in tree.children]
         if child_embs:
             child_stack = torch.stack(child_embs, dim=0)
             child_mean = child_stack.mean(dim=0)
@@ -1400,9 +1682,54 @@ class PlanTreeEncoder(nn.Module):
             + self.child_mean_proj(child_mean)
             + self.child_max_proj(child_max)
         )
+        if self.role_proj is not None and tree.join_children is not None:
+            outer, inner = tree.join_children
+            x = x + self.role_proj(child_embs[outer] - child_embs[inner])
         x = F.silu(self.norm(x))
         x = x + 0.5 * child_mean
         return self.block(x)
+
+    def _encode_tree_batched(self, tree, device, weights):
+        # Equal-height nodes are independent; split them by arity to avoid padding.
+        levels = {}
+        embeddings = {}
+
+        def visit(node):
+            if node is None or node.is_sentinel:
+                embeddings[id(node)] = self.empty_embedding.to(device)
+                return -1
+            height = max((visit(child) for child in node.children), default=-1) + 1
+            levels.setdefault((height, len(node.children)), []).append(node)
+            return height
+
+        visit(tree)
+        for (_, arity), nodes in sorted(levels.items()):
+            op = self.op_embed(torch.stack([node.op_tensor(device) for node in nodes]))
+            feat = torch.stack([node.feat_tensor(device) for node in nodes])
+            if weights is not None:
+                op = op * weights[0]
+                feat = feat * weights[[1, 1, 1, 1, 1, 2, 2, 3, 3, 3]]
+            base = self.self_proj(self.node_base(torch.cat([op, feat], dim=1)))
+            if arity:
+                children = torch.stack([
+                    embeddings[id(child)] for node in nodes for child in node.children
+                ]).reshape(len(nodes), arity, self.out_dim)
+                mean = children.mean(dim=1)
+                maximum = children.max(dim=1).values
+            else:
+                mean = maximum = torch.zeros_like(base)
+            x = base + self.child_mean_proj(mean) + self.child_max_proj(maximum)
+            if self.role_proj is not None:
+                roles = [
+                    embeddings[id(node.children[outer])] - embeddings[id(node.children[inner])]
+                    if node.join_children is not None else mean.new_zeros(self.out_dim)
+                    for node in nodes
+                    for outer, inner in (node.join_children or (0, 0),)
+                ]
+                x = x + self.role_proj(torch.stack(roles))
+            out = self.block(F.silu(self.norm(x)) + 0.5 * mean)
+            embeddings.update(zip(map(id, nodes), out.unbind(0)))
+        return embeddings[id(tree)]
 
     def forward_batch(
         self, trees: List[PlanTree], device: torch.device
@@ -1411,17 +1738,75 @@ class PlanTreeEncoder(nn.Module):
 
 
 class BaseNetworkTransfer(nn.Module):
-    """Single supported encoder: table+column hetero graph + TreeCNN plan encoder."""
+    """Encode stage-specific query graphs and physical plan trees."""
 
-    def __init__(self, hidden: int = 128):
+    def __init__(self, hidden: int = 128, *, enhanced_variant: str | None = None):
         super().__init__()
         lite_hidden = min(hidden, 96)
         self.hidden_out = lite_hidden
-        self.graph_encoder = HeteroQueryGraphEncoder(GRAPH_EMB_DIM, n_layers=2)
-        self.plan_encoder = PlanTreeEncoder(PLAN_EMB_DIM)
+        predicate_mode = {"predicate_distribution": "learned", "predicate_summary": "summary"}.get(enhanced_variant)
+        self.predicate_mode = predicate_mode
+        batched = (
+            enhanced_variant in {
+                "batched_encoder", "batched_adapt", "join_skew", "join_skew_q", "join_skew_qw",
+                "batched_feedback",
+            }
+            or predicate_mode is not None
+        )
+        self.graph_encoder = HeteroQueryGraphEncoder(
+            GRAPH_EMB_DIM, n_layers=2, batched=batched, predicate_mode=predicate_mode,
+            join_skew=enhanced_variant in {"join_skew", "join_skew_q", "join_skew_qw"},
+            query_skew=enhanced_variant in {"join_skew_q", "join_skew_qw"},
+        )
+        self.plan_encoder = PlanTreeEncoder(
+            PLAN_EMB_DIM, role_aware=enhanced_variant in {"encoder", "both"}, batched=batched
+        )
         self.dec_trunk = self._make_trunk(DEC_STATE_DIM, lite_hidden)
+        # join_skew_qw: a wide (linear) path from the pooled query-level skew
+        # summary straight into the Dec representation, next to the deep
+        # graph path; zero-initialized and gated like the other skew modules.
+        self.dec_skew_wide = None
+        if enhanced_variant == "join_skew_qw":
+            with torch.random.fork_rng(devices=[]):
+                self.dec_skew_wide = nn.Linear(2 * JOIN_FANOUT_DIM, lite_hidden, bias=False)
+            nn.init.zeros_(self.dec_skew_wide.weight)
         self.enum_trunk = self._make_trunk(ENUM_STATE_DIM, lite_hidden)
         self.adapt_trunk = self._make_trunk(ADAPT_STATE_DIM, lite_hidden)
+        self.adapt_stats_adapter = None
+        self.adapt_ajoin_stats = enhanced_variant in {
+            "adapt_ajoin_stats", "adapt_enable_ajoin_stats",
+        }
+        if enhanced_variant in {"adapt_stats", "batched_adapt"} or self.adapt_ajoin_stats:
+            self.adapt_stats_adapter = nn.Sequential(
+                nn.Linear(ADAPT_STATS_DIM + ADAPT_CTX_DIM, 32),
+                nn.SiLU(),
+                nn.Linear(32, lite_hidden, bias=False),
+            )
+            nn.init.zeros_(self.adapt_stats_adapter[-1].weight)
+        self.feature_gates = nn.ParameterDict()
+        if enhanced_variant in {"feature", "both"}:
+            for stage, groups in (("dec", 5), ("enum", 5), ("adapt", 4)):
+                self.feature_gates[stage] = nn.Parameter(torch.zeros(groups))
+
+    def _feature_weights(self, stage: str) -> torch.Tensor | None:
+        if stage not in self.feature_gates:
+            return None
+        return 2.0 * self.feature_gates[stage].sigmoid()
+
+    @staticmethod
+    def adapt_statistics(state: StructuredState, device: torch.device) -> torch.Tensor:
+        stats = state.current_plan.adapt_stats
+        if stats is None:
+            stats = np.zeros(ADAPT_STATS_DIM, dtype=np.float32)
+        return torch.cat([state.tensor("adapt_stats", stats, device),
+                          state.tensor("ctx", state.ctx, device)])
+
+    def adapt_representation(self, plan_embedding, state, device):
+        ctx = state.tensor("ctx", state.ctx, device)
+        hidden = self.adapt_trunk(torch.cat([plan_embedding, ctx], dim=0))
+        if self.adapt_stats_adapter is not None and not self.adapt_ajoin_stats:
+            hidden = hidden + self.adapt_stats_adapter(self.adapt_statistics(state, device))
+        return hidden
 
     @staticmethod
     def _make_trunk(input_dim: int, hidden: int) -> nn.Sequential:
@@ -1445,20 +1830,35 @@ class BaseNetworkTransfer(nn.Module):
             current_plan_emb = self.plan_encoder.encode_tree(
                 state.current_plan,
                 device,
+                self._feature_weights("adapt"),
             )
             if detach_shared:
                 current_plan_emb = current_plan_emb.detach()
-            ctx = state.tensor("ctx", state.ctx, device)
-            return self.adapt_trunk(torch.cat([current_plan_emb, ctx], dim=0))
+            return self.adapt_representation(current_plan_emb, state, device)
 
-        graph_emb = self.graph_encoder(state.query_graph, device)
+        stage = "dec" if state.level == "dec" else "enum"
+        graph_emb = self.graph_encoder(
+            state.query_graph, device, self._feature_weights(stage)
+        )
         if detach_shared:
             graph_emb = graph_emb.detach()
         if state.level == "dec":
             ctx = state.tensor("ctx", state.ctx, device)
             fused = torch.cat([graph_emb, ctx], dim=0)
-            return self.dec_trunk(fused)
+            hidden = self.dec_trunk(fused)
+            if self.dec_skew_wide is not None:
+                hidden = hidden + self._dec_skew_wide(state.query_graph, device)
+            return hidden
         return self.enum_trunk(graph_emb)
+
+    def _dec_skew_wide(self, qgraph, device: torch.device) -> torch.Tensor:
+        feats = qgraph.join_skew_features
+        if feats is None or len(feats) == 0:
+            return torch.zeros(self.dec_skew_wide.out_features, device=device)
+        skew = qgraph.tensor("join_skew_features", feats, device)
+        if not bool((skew[:, JOIN_SKEW_GAP_INDEX] > JOIN_SKEW_GATE).any()):
+            return skew.new_zeros(self.dec_skew_wide.out_features)
+        return self.dec_skew_wide(torch.cat([skew.max(dim=0).values, skew.mean(dim=0)]))
 
     def encode_structured_batch(
         self,

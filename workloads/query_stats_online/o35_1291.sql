@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, votes as v, badges as b, users as u WHERE u.Id =c.UserId AND c.UserId = p.OwnerUserId AND p.OwnerUserId = v.UserId AND v.UserId = b.UserId AND c.Score=0 AND p.CommentCount=3 AND p.FavoriteCount>=10 AND p.Score>=1 AND p.Score<=1 AND p.ViewCount<=27 AND u.Reputation>=146 AND u.Reputation<=180 AND u.Views>=1 AND u.Views<=1;

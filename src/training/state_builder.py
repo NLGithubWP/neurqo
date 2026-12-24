@@ -26,7 +26,7 @@ from model.encoders.state import (
     plan_to_tree,
     remove_query_graph_topology,
 )
-from optimization.state import runtime_relation_plan
+from optimization.state import runtime_relation_plan, temp_relation_plan
 from optimization.action_vocabulary import canonical_phase, normalize_policy_state
 
 
@@ -47,6 +47,9 @@ class ExecutionStateBuilder:
         *,
         catalog: CatalogInfo | None = None,
         catalog_path: str | Path | None = None,
+        include_adapt_stats: bool = False,
+        include_predicate_distribution: bool = False,
+        include_temp_relation_sizes: bool = False,
     ) -> None:
         if state_ablation not in STATE_ABLATIONS:
             raise ValueError(
@@ -65,6 +68,9 @@ class ExecutionStateBuilder:
             catalog = CatalogInfo(selected_path)
         self.catalog = catalog
         self.state_ablation = state_ablation
+        self.include_adapt_stats = include_adapt_stats
+        self.include_predicate_distribution = include_predicate_distribution
+        self.include_temp_relation_sizes = include_temp_relation_sizes
         self.cache: dict[tuple[str, str], StructuredState] = {}
 
     def build(
@@ -92,7 +98,9 @@ class ExecutionStateBuilder:
                 enum_action=str(state.get("enum_action") or "native"),
                 enum_k=int(state.get("enum_k") or 0),
             )
-            plan_tree = plan_to_tree(plan_json, catalog=self.catalog)
+            plan_tree = plan_to_tree(
+                plan_json, catalog=self.catalog, include_adapt_stats=self.include_adapt_stats
+            )
             if self.state_ablation == "no_plan_topology":
                 plan_tree = flatten_plan_tree_topology(plan_tree)
             structured = StructuredState(
@@ -113,16 +121,22 @@ class ExecutionStateBuilder:
 
         level = "dec" if phase in {"dec", "sched"} else "enum"
         sql = str(state.get("sql") or state.get("original_sql") or "")
-        plan_json = normalize_db_plan_json(
-            state.get("plan_json") or state.get("plan") or runtime_relation_plan(state)
-        )
+        if level != "dec":
+            plan_json = normalize_db_plan_json(
+                state.get("plan_json") or state.get("plan") or runtime_relation_plan(state)
+            )
+        elif self.include_temp_relation_sizes:
+            plan_json = normalize_db_plan_json(temp_relation_plan(state))
+        else:
+            plan_json = None
         try:
             graph = parse_query_graph(sql)
             query_graph, _stats = build_transfer_graph_state(
                 sql,
                 graph,
                 self.catalog,
-                plan_json=(None if level == "dec" else plan_json),
+                plan_json=plan_json,
+                include_predicate_distribution=self.include_predicate_distribution,
             )
             if self.state_ablation == "no_query_topology":
                 query_graph = remove_query_graph_topology(query_graph)

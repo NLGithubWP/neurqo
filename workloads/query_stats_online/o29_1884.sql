@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, votes as v, users as u WHERE p.Id = ph.PostId AND u.Id = p.OwnerUserId AND p.Id = v.PostId AND p.CommentCount>=4 AND p.CommentCount<=4 AND p.PostTypeId=6 AND p.Score>=37;

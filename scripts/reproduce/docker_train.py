@@ -17,6 +17,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = "benchmarking.dataset_training"
+# SQL parser of the predicate encoder (optional dependency in pyproject.toml);
+# the TKDE runs used this exact version.
+PGLAST_VERSION = "7.25"
 
 
 def docker_python(container, code, *arguments, **kwargs):
@@ -54,6 +57,37 @@ def validate_dataset(dataset, root=ROOT):
         raise ValueError(f"register {dataset.upper()} in workloads/train_test.py first")
     if not (root / "workloads" / f"query_{dataset}").is_dir():
         raise ValueError(f"missing workloads/query_{dataset}")
+
+
+def ensure_pglast(container, version=PGLAST_VERSION):
+    """Install pglast for the container user unless that version is already importable."""
+    probe = (
+        "import sys, pglast; "
+        f"sys.exit(pglast.__version__.lstrip('v') != {version!r})"
+    )
+    found = subprocess.run(
+        ["docker", "exec", "-u", "neurdb", container, "python", "-c", probe],
+        capture_output=True,
+    )
+    if found.returncode == 0:
+        return
+    subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-u",
+            "neurdb",
+            container,
+            "python",
+            "-m",
+            "pip",
+            "install",
+            "--user",
+            "--quiet",
+            f"pglast=={version}",
+        ],
+        check=True,
+    )
 
 
 def stage_source(container, workspace, root=ROOT):

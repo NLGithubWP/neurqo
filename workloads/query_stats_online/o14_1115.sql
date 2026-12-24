@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM posts as p, postLinks as pl, users as u WHERE p.Id = pl.PostId AND p.OwnerUserId = u.Id AND p.CommentCount<=3 AND p.FavoriteCount<=1 AND u.CreationDate<='2014-05-19 17:19:01'::timestamp;

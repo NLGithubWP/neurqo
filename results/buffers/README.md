@@ -53,3 +53,19 @@ The released payloads retain their original action fields. The buffer reader
 maps those fields to Dec, Sched, Enum, Filter, and AJoin in memory. This legacy
 adapter is read-only: released files are never rewritten, and newly appended or
 merged records are stored only with the canonical action vocabulary.
+
+## TKDE extension buffers (`tkde/`)
+
+`tkde/` holds the buffers of the final TKDE runs, in the same `replay_cache` format (file suffix
+`.sqlite`). They are not in git and ship in [neurqo-tkde-results.zip on Google Drive](https://drive.google.com/file/d/1z6Ed0FSARlm93CZ2mtpvf3rPUKFRse58/view?usp=sharing) (see
+`results/benchmark/tkde/README.md`). File names match the run names in `results/benchmark/tkde/` (see its README for which
+table or figure uses which file); scripts read them through their default `--experience-root`.
+
+| Files | Purpose |
+|---|---|
+| `enhanced_{job,stack}_batchedcs_*`, `enhanced_tpch_batchedcs_*` | NeurQO + Batched + CS on JOB, STACK, TPC-H (Table IV) |
+| `enhanced_stats_{base,batched,batchedcs}_*` | NeurQO, + Batched, + Batched + CS on STATS-CEB (Table IV, Figure 4, Sec. V-E) |
+| `enhanced_{job,stack,tpch,stats}_collection.sqlite` | Action-level feedback collected before training, used to seed each run |
+| `enhanced_stats_main_baselines.sqlite` | Non-learned baselines on STATS-CEB |
+| `enhanced_transfer_*`, `enhanced_mixedft_stats_*` | Zero-shot transfer and mixed-workload runs (Figure 5) |
+| `enhanced_{job_online,stack_online2,stats_online}_a5_sim_fixed.sqlite` | Per-query end-to-end times of PostgreSQL and the five actions on the three shifting streams, used by the online simulator (Tables V and VI, Figure 6) |

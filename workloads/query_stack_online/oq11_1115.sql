@@ -1,0 +1,1 @@
+SELECT count(*) FROM tag AS t, site AS s, question AS q, tag_question AS tq WHERE t.site_id = s.site_id AND q.site_id = s.site_id AND tq.site_id = s.site_id AND tq.question_id = q.id AND tq.tag_id = t.id AND s.site_name IN ('cstheory', 'engineering') AND t.name IN ('inversion', 'word-request', 'tmnt-2003', 'food-production') AND q.view_count >= 647 AND q.view_count <= 1527;

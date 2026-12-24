@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u, badges as b WHERE b.UserId = u.Id AND p.OwnerUserId = u.Id AND ph.UserId = u.Id AND p.AnswerCount>=3 AND p.FavoriteCount>=11 AND u.CreationDate<='2010-08-17 18:20:44'::timestamp;

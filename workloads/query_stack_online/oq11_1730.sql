@@ -1,0 +1,1 @@
+SELECT count(*) FROM tag AS t, site AS s, question AS q, tag_question AS tq WHERE t.site_id = s.site_id AND q.site_id = s.site_id AND tq.site_id = s.site_id AND tq.question_id = q.id AND tq.tag_id = t.id AND s.site_name IN ('woodworking', 'mechanics') AND t.name IN ('bioperl', 'mtm', 'emergency-mode', 'basedon', 'selection-bias') AND q.view_count >= 353 AND q.view_count <= 554;

@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM posts as p, postLinks as pl, postHistory as ph WHERE p.Id = pl.PostId AND pl.PostId = ph.PostId AND p.CreationDate>='2014-09-02 05:03:03'::timestamp AND ph.CreationDate>='2014-05-13 15:23:37'::timestamp;

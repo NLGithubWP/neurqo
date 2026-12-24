@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM votes as v, posts as p, badges as b, users as u WHERE u.Id = v.UserId AND u.Id = p.OwnerUserId AND u.Id = b.UserId AND b.Date>='2013-09-20 19:41:14'::timestamp AND b.Date<='2014-02-19 16:24:29'::timestamp AND p.AnswerCount<=0 AND p.Score<=1 AND u.CreationDate>='2014-03-01 20:50:11'::timestamp AND v.CreationDate<='2011-02-05 20:23:34'::timestamp;

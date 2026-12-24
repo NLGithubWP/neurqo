@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postLinks as pl, posts as p, users as u, badges as b WHERE p.Id = pl.RelatedPostId AND u.Id = p.OwnerUserId AND u.Id = b.UserId AND p.CommentCount<=2 AND p.Score>=2 AND pl.LinkTypeId=3 AND u.CreationDate>='2011-06-25 13:46:10'::timestamp AND u.CreationDate<='2014-05-25 20:34:29'::timestamp AND u.Views<=0;

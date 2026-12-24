@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u WHERE p.OwnerUserId = u.Id AND ph.UserId = u.Id AND p.FavoriteCount<=1 AND ph.CreationDate>='2014-09-11 11:52:36'::timestamp AND u.CreationDate>='2013-12-12 08:18:06'::timestamp AND u.CreationDate<='2013-12-15 16:04:36'::timestamp AND u.UpVotes>=2 AND u.Views>=113;

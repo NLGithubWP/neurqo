@@ -278,7 +278,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--workload",
-        choices=["JOB", "STACK", "TPCH", "all"],
+        choices=["JOB", "STACK", "TPCH", "STATS", "all"],
         default="all",
     )
     parser.add_argument(

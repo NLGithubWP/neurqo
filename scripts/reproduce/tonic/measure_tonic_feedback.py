@@ -117,6 +117,10 @@ def revision_assignments(workload, skeleton, sample_limit, seed):
     if (
         workload == "STACK"
         and skeleton.query_id.split("_", 1)[0] in {"q2", "q3"}
+    ) or (
+        # TKDE STATS-CEB: exhaustive like TPC-H unless the space exceeds the STACK sample size
+        workload == "STATS"
+        and (1 << skeleton.decision_count) > sample_limit
     ):
         return (
             sampled_assignments(skeleton, sample_limit, seed),
@@ -393,7 +397,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--workload",
-        choices=["JOB", "STACK", "TPCH", "all"],
+        choices=["JOB", "STACK", "TPCH", "STATS", "all"],
         default="all",
     )
     parser.add_argument(

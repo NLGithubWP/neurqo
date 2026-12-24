@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.distributions import Categorical
 
 from .action_space import (
+    ADAPT_LABELS,
     N_DEC,
     N_ADAPT,
     N_SCHED,
@@ -23,13 +24,15 @@ from .action_space import (
 from ..encoders.state import BaseNetworkTransfer, StructuredState
 from optimization.action_vocabulary import canonical_phase
 
+ADAPT_AJOIN_VARIANTS = ("adapt_ajoin_stats", "adapt_enable_ajoin_stats")
+
 
 class BaseNetwork(nn.Module):
     """Shared query/plan encoders and stage-private representation trunks."""
 
-    def __init__(self, hidden: int = 128):
+    def __init__(self, hidden: int = 128, *, enhanced_variant: str | None = None):
         super().__init__()
-        self.encoder = BaseNetworkTransfer(hidden)
+        self.encoder = BaseNetworkTransfer(hidden, enhanced_variant=enhanced_variant)
         self.hidden_out = getattr(self.encoder, "hidden_out", hidden)
         self.sched_adapter = nn.Sequential(
             nn.Linear(self.hidden_out, self.hidden_out),
@@ -66,8 +69,16 @@ class BaseNetwork(nn.Module):
 class HACNetwork(BaseNetwork):
     """Hierarchical actor--critic over Dec, Sched, Enum, and Adapt."""
 
-    def __init__(self, hidden: int = 128):
-        super().__init__(hidden)
+    def __init__(self, hidden: int = 128, *, enhanced_variant: str | None = None):
+        if enhanced_variant not in {
+            None, "feature", "encoder", "both", "batched_encoder", "adapt_stats",
+            "predicate_distribution", "predicate_summary", "batched_adapt",
+            "join_skew", "join_skew_q", "join_skew_qw", "batched_feedback",
+            *ADAPT_AJOIN_VARIANTS,
+        }:
+            raise ValueError(f"unknown enhanced variant: {enhanced_variant!r}")
+        super().__init__(hidden, enhanced_variant=enhanced_variant)
+        self.enhanced_variant = enhanced_variant
         self.dec_actor = nn.Linear(self.hidden_out, N_DEC)
         self.dec_critic = nn.Linear(self.hidden_out, 1)
         self.sched_actor = nn.Linear(self.hidden_out, N_SCHED)
@@ -77,6 +88,26 @@ class HACNetwork(BaseNetwork):
         self.adapt_actor = nn.Linear(self.hidden_out, N_ADAPT)
         self.adapt_cost_head = nn.Linear(self.hidden_out, N_ADAPT)
         self.adapt_critic = nn.Linear(self.hidden_out, 1)
+
+    def adapt_logits(self, hidden, state, mask, device):
+        logits = self.adapt_actor(hidden)
+        if self.enhanced_variant not in ADAPT_AJOIN_VARIANTS:
+            return logits, mask
+        # Keep the released Filter choice while learning to change AJoin.
+        mask = torch.as_tensor(mask, device=device)
+        filter_enabled = torch.as_tensor(
+            [label.startswith("filter_") for label in ADAPT_LABELS], device=device
+        )
+        incumbent = logits.masked_fill(mask <= 0, -torch.inf).argmax()
+        mask = mask * (filter_enabled == filter_enabled[incumbent])
+        if self.enhanced_variant == "adapt_enable_ajoin_stats":
+            ajoin_enabled = torch.as_tensor(
+                ["ajoin" in label for label in ADAPT_LABELS], device=device
+            )
+            mask = mask * (~ajoin_enabled[incumbent] | ajoin_enabled)
+        features = self.encoder.adapt_statistics(state, device)
+        residual = self.encoder.adapt_stats_adapter(features)
+        return logits + F.linear(residual, self.adapt_actor.weight), mask
 
 
 def _mixed_masked_categorical(
@@ -163,8 +194,13 @@ def ppo_update(
     lam: float = 0.95,
     freeze_encoder: bool = False,
     diagnostics: Optional[Dict[str, Any]] = None,
+    detach_query_encoder: bool = False,
 ) -> float:
-    """Apply one on-policy PPO update to a stage-specific policy head."""
+    """Apply one on-policy PPO update to a stage-specific policy head.
+
+    ``detach_query_encoder`` keeps the shared query-graph encoder fixed for a
+    Dec update while still training the Dec trunk and heads.
+    """
     level = canonical_phase(level)
     if method not in {"hac", "smdp", "standardmdp", "standardmdp_rl"}:
         raise ValueError(f"unsupported policy method: {method}")
@@ -238,7 +274,8 @@ def ppo_update(
                 transitions,
                 indices,
                 device,
-                detach_shared=train_private_trunk,
+                detach_shared=train_private_trunk
+                or (detach_query_encoder and level == "dec"),
             )
             if freeze_encoder and not train_private_trunk:
                 hidden = hidden.detach()

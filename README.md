@@ -106,3 +106,5 @@ For each protocol, WS is the sum of PG test times across folds divided by the su
 ## Reproduce the Paper Experiments
 
 See [the reproduction guide](docs/reproduce.md) for instructions on reproducing the experiments in our paper.
+
+The data behind the TKDE extension, "Self-Adaptive Learned Query Optimization" (checkpoints, execution buffers, and benchmark records), are released separately: **Download:** [neurqo-tkde-results.zip on Google Drive](https://drive.google.com/file/d/1z6Ed0FSARlm93CZ2mtpvf3rPUKFRse58/view?usp=sharing), approximately 713 MiB. Unzip it at the repository root; [results/benchmark/tkde/README.md](results/benchmark/tkde/README.md) lists which table or figure uses which file.

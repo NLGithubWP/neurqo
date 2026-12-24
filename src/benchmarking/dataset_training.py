@@ -17,6 +17,7 @@ from benchmarking.database_runner import create_catalog_snapshot
 from benchmarking.orchestration import run_command
 from benchmarking.utils import write_json_atomic
 from benchmarking.workloads import (
+    QUERY_DIRECTORIES,
     ROOT,
     SPLIT_PROTOCOLS,
     WORKLOAD_DATABASES,
@@ -25,7 +26,7 @@ from benchmarking.workloads import (
     split_folds,
     workload_query_ids,
 )
-from optimization.actions import workload_metrics
+from optimization.actions import hash_result_rows, workload_metrics
 from optimization.decomposition_eligibility import summarize_query_compatibility
 from optimization.query_compatibility import classify_spj_compatibility
 
@@ -133,6 +134,12 @@ def collector_command(
 
 
 def training_command(request: dict, spec: dict, baseline: Path) -> list[str]:
+    # Optional: start from a given (e.g. enhanced-variant) initialization.
+    initial = (
+        ["--initial-checkpoint", str(request["initial_checkpoint"])]
+        if request.get("initial_checkpoint")
+        else []
+    )
     return [
         sys.executable,
         "-m",
@@ -170,6 +177,19 @@ def training_command(request: dict, spec: dict, baseline: Path) -> list[str]:
         "1",
         "--formal-execution-cache",
         "read-write",
+        *initial,
+        # Optional: keep the bootstrap's shared query encoder fixed online.
+        *(["--online-freeze-shared-encoder"] if request.get("online_freeze_shared_encoder") else []),
+        # Optional: repeat a run with another trainer/sampling seed.
+        *(["--seed", str(request["seed"])] if request.get("seed") is not None else []),
+        # Optional: weight Dec/Sched replay by the runtime at stake (no class balancing).
+        *(["--replay-cost-sensitive"] if request.get("replay_cost_sensitive") else []),
+        # Optional: cost-sensitive soft replay targets instead of class-balanced hard labels.
+        *(
+            ["--replay-action-cost-temperature", str(request["replay_action_cost_temperature"])]
+            if request.get("replay_action_cost_temperature")
+            else []
+        ),
     ]
 
 
@@ -179,6 +199,40 @@ def ensure_valid(summary: dict) -> None:
             raise RuntimeError(
                 f"invalid results in {name}; inspect the saved episodes before training"
             )
+
+
+def add_semantic_validation(workload: str, baseline: Path) -> None:
+    """Attach full-result checks for queries whose LIMIT cuts through ties.
+
+    ``workloads/<dir>/semantic_validation.json`` lists those queries with the
+    SQL without LIMIT. The full result is measured here on PostgreSQL (NeurQO
+    off), so action_runner can accept a different tie-break at the LIMIT
+    boundary when the same profile reproduces the full result.
+    """
+    directory = QUERY_DIRECTORIES.get(workload)
+    spec_path = ROOT / "workloads" / str(directory) / "semantic_validation.json"
+    if directory is None or not spec_path.is_file():
+        return
+    entries = json.loads(baseline.read_text())
+    connection = connect(workload, host="127.0.0.1", port=5432, user="neurdb")
+    try:
+        for query_id, spec in json.loads(spec_path.read_text()).items():
+            with connection.cursor() as cursor:
+                cursor.execute("SET neurqo = off")
+                cursor.execute("SET statement_timeout = 600000")
+                cursor.execute(spec["sql"])
+                result_hash, result_rows = hash_result_rows(cursor)
+            entries[query_id]["semantic_validation"] = {
+                "mode": "full_result",
+                "reason": spec["reason"],
+                "sql": spec["sql"],
+                "sql_sha256": hashlib.sha256(spec["sql"].encode()).hexdigest(),
+                "result_hash": result_hash,
+                "result_rows": result_rows,
+            }
+    finally:
+        connection.close()
+    write_json_atomic(baseline, entries)
 
 
 def collect_and_train(request: dict) -> None:
@@ -202,25 +256,34 @@ def collect_and_train(request: dict) -> None:
     )
     report_root = workspace / "reports" / workload.lower()
     baseline = report_root / "postgres" / "baseline.json"
-    run_command(
-        collector_command(request, experiment="postgres", profiles="pg", role="all")
-    )
-    profiles = ["neurqo_none", "top5", "lip_selective", "aja_conservative"]
-    if analysis["workloads"][workload]["recommend_decomposition_enabled"]:
-        profiles.insert(1, "query_split")
-    # The no-action NeurQO trajectory supplies a comparable stop/native label.
-    run_command(
-        collector_command(
-            request,
-            experiment="actions",
-            profiles=",".join(profiles),
-            baseline=baseline,
-            role="all",
-            replay_group=request["replay_group"],
-            catalog_path=workspace / "catalog.json",
-            execution_cache="read-write",
+    reuse = request.get("reuse_collection")
+    if reuse:
+        # Reuse an earlier run's PG reference and independent-action reports
+        # (same database, SQL, action config and shared experience buffer).
+        source = Path(reuse) / "reports" / workload.lower()
+        for name in ("postgres", "actions"):
+            shutil.copytree(source / name, report_root / name, dirs_exist_ok=True)
+    else:
+        run_command(
+            collector_command(request, experiment="postgres", profiles="pg", role="all")
         )
-    )
+        add_semantic_validation(workload, baseline)
+        profiles = ["neurqo_none", "top5", "lip_selective", "aja_conservative"]
+        if analysis["workloads"][workload]["recommend_decomposition_enabled"]:
+            profiles.insert(1, "query_split")
+        # The no-action NeurQO trajectory supplies a comparable stop/native label.
+        run_command(
+            collector_command(
+                request,
+                experiment="actions",
+                profiles=",".join(profiles),
+                baseline=baseline,
+                role="all",
+                replay_group=request["replay_group"],
+                catalog_path=workspace / "catalog.json",
+                execution_cache="read-write",
+            )
+        )
     ensure_valid(json.loads((report_root / "actions/summary.json").read_text()))
     deployment = {
         **request,

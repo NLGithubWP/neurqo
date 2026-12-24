@@ -21,6 +21,9 @@ neurqo-train-mixed = "training.multi_workload:main"
 neurqo-incremental-trainer = "training.incremental_trainer:main"
 neurqo-benchmark = "benchmarking.cli:main"
 
+[project.optional-dependencies]
+predicate-distribution = ["pglast>=7,<8"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = [

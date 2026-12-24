@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, posts as p, postLinks as pl, users as u WHERE p.Id = c.PostId AND p.Id = pl.RelatedPostId AND p.OwnerUserId = u.Id AND c.CreationDate>='2012-03-16 16:38:59'::timestamp AND c.CreationDate<='2014-05-10 05:17:41'::timestamp AND u.CreationDate>='2012-07-16 13:46:45'::timestamp AND u.UpVotes>=0;

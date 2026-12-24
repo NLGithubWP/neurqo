@@ -81,6 +81,12 @@ DEFAULT_EPOCHS = 150
 DEFAULT_SEED = 1234
 NORM = 100
 
+
+def query_number(query_id) -> int:
+    """Integer seed offset for a query id: int(id) for TPC-H, digits of t01_q001-style ids for STATS."""
+    text = str(query_id)
+    return int(text) if text.isdigit() else int("".join(ch for ch in text if ch.isdigit()))
+
 COMPARISON_OPERATORS = {"eq", "neq", "gt", "gte", "lt", "lte"}
 JOIN_CLAUSE_RE = re.compile(r"(?:^| )join$")
 QUALIFIED_COLUMN_RE = re.compile(
@@ -673,7 +679,7 @@ def validate() -> dict:
                 encoding = sample_plan_encoding(
                     num_edges,
                     spec["valid_edges"],
-                    DEFAULT_SEED + int(query_id),
+                    DEFAULT_SEED + query_number(query_id),
                 )
                 hints = hints_from_encoding(spec, encoding)
                 try:
@@ -781,7 +787,7 @@ def collect(candidates: int = DEFAULT_CANDIDATES) -> None:
                         timing.record(resumed=True)
                         continue
 
-                    seed = DEFAULT_SEED + int(query_id) * 10000 + candidate_id
+                    seed = DEFAULT_SEED + query_number(query_id) * 10000 + candidate_id
                     encoding = sample_plan_encoding(
                         num_edges, spec["valid_edges"], seed
                     )
@@ -1400,7 +1406,7 @@ def evaluate(n_models: int = DEFAULT_MODELS) -> dict:
                             DEFAULT_SEED
                             + 100000 * run_id
                             + 1000 * sum(ord(char) for char in fold)
-                            + int(query_id)
+                            + query_number(query_id)
                         )
                         input_encoding = sample_plan_encoding(
                             num_edges, spec["valid_edges"], inference_seed

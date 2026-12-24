@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM votes as v, posts as p, users as u WHERE v.PostId = p.Id AND v.UserId = u.Id AND p.CreationDate>='2010-11-08 12:10:09'::timestamp AND p.CreationDate<='2014-06-04 07:29:45'::timestamp AND p.Score>=0 AND u.CreationDate>='2012-04-10 13:23:41'::timestamp AND u.CreationDate<='2014-03-13 16:18:17'::timestamp AND u.UpVotes>=0;

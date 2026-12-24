@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u WHERE p.OwnerUserId = u.Id AND ph.UserId = u.Id AND p.CommentCount>=0 AND p.CommentCount<=0 AND p.Score>=18 AND u.UpVotes>=2 AND u.UpVotes<=2;

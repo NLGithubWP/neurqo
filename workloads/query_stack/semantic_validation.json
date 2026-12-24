@@ -1,0 +1,6 @@
+{
+  "q13_935e2051": {
+    "reason": "ORDER BY COUNT(*) DESC has nondeterministic ties at the LIMIT 100 boundary",
+    "sql": "SELECT acc.location, count(*)\nFROM\nsite as s,\nso_user as u1,\nquestion as q1,\nanswer as a1,\ntag as t1,\ntag_question as tq1,\nbadge as b,\naccount as acc\nWHERE\ns.site_id = q1.site_id\nAND s.site_id = u1.site_id\nAND s.site_id = a1.site_id\nAND s.site_id = t1.site_id\nAND s.site_id = tq1.site_id\nAND s.site_id = b.site_id\nAND q1.id = tq1.question_id\nAND q1.id = a1.question_id\nAND a1.owner_user_id = u1.id\nAND t1.id = tq1.tag_id\nAND b.user_id = u1.id\nAND acc.id = u1.account_id\nAND (s.site_name in ('stackoverflow','superuser'))\nAND (t1.name in ('asynchronous','jquery','properties','request','spring-security','ubuntu'))\nAND (q1.view_count >= 0)\nAND (q1.view_count <= 100)\nAND (u1.reputation >= 0)\nAND (u1.reputation <= 100)\nAND (b.name in ('Nice Question','Student'))\nGROUP BY acc.location\nORDER BY COUNT(*)\nDESC\n;"
+  }
+}

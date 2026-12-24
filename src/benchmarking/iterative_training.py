@@ -178,6 +178,8 @@ def trainer_command(
     ]
     if args.replay_action_cost_regression:
         command.append("--replay-action-cost-regression")
+    if getattr(args, "replay_cost_sensitive", False):
+        command.append("--replay-cost-sensitive")
     for phase in ("dec", "sched", "enum", "adapt"):
         phase_epochs = getattr(args, f"{phase}_replay_epochs")
         if phase_epochs is not None:
@@ -248,6 +250,15 @@ def trainer_command(
         command.append("--initialize-only")
     if replay_only:
         command.append("--replay-only")
+    if (
+        getattr(args, "online_freeze_shared_encoder", False)
+        and base_checkpoint is not None
+        and source_policy_version is not None
+        and not (initialize_only or replay_only)
+    ):
+        # Online iterations only: the supervised bootstrap still trains the
+        # shared query-graph encoder.
+        command.append("--freeze-shared-encoder")
     return command
 
 
@@ -713,6 +724,14 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="override replay epochs for pretraining only",
     )
+    parser.add_argument(
+        "--online-freeze-shared-encoder",
+        action="store_true",
+        help=(
+            "online iterations keep the shared query-graph encoder learned by "
+            "the bootstrap fixed; stage trunks and heads still train"
+        ),
+    )
     parser.add_argument("--independent-prior-epochs", type=int, default=0)
     for phase in ("dec", "sched", "enum", "adapt"):
         parser.add_argument(f"--independent-{phase}-prior-epochs", type=int)
@@ -775,6 +794,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--replay-action-cost-regression",
         action="store_true",
+    )
+    parser.add_argument(
+        "--replay-cost-sensitive",
+        action="store_true",
+        help="weight Dec/Sched replay targets by the runtime at stake instead of class balancing",
     )
     parser.add_argument("--disable-runtime-replay", action="store_true")
     parser.add_argument(

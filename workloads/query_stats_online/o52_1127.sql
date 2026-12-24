@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, postHistory as ph, votes as v, users as u WHERE v.UserId = u.Id AND c.UserId = u.Id AND ph.UserId = u.Id AND c.CreationDate>='2012-09-01 09:58:54'::timestamp AND c.CreationDate<='2014-02-20 21:10:54'::timestamp AND u.CreationDate<='2013-02-19 17:10:55'::timestamp AND u.DownVotes>=0 AND u.Views<=0;

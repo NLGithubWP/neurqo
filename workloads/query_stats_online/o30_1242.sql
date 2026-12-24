@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u, badges as b WHERE u.Id = p.OwnerUserId AND p.OwnerUserId = ph.UserId AND ph.UserId = b.UserId AND p.Score>=17 AND ph.PostHistoryTypeId=2 AND u.UpVotes>=0 AND u.UpVotes<=0;

@@ -81,6 +81,12 @@ def prepare_query_dir(workload: str, output_root: Path) -> Path:
     for query_id in workload_query_ids(workload):
         path = query_dir / "{}.sql".format(query_id)
         sql = query_sql(workload, query_id)
+        if workload == "STATS":
+            # STATS-CEB uses unquoted mixed-case identifiers (u.UpVotes, postHistory). PostgreSQL folds
+            # them to lower case, but FASTgres matches parsed names against the catalog verbatim. The
+            # only literals are timestamps, so lower-casing names the same objects. These files are
+            # parsed for features only; test execution uses the original query_sql text.
+            sql = sql.lower()
         if not path.is_file() or path.read_text() != sql:
             path.write_text(sql)
         expected.add(path.name)
@@ -668,6 +674,7 @@ def run_workload(args, workload):
         "JOB": "imdb_ori",
         "STACK": "so",
         "TPCH": "tpch",
+        "STATS": "enhanced_stats",
     }[workload]
     connection_string = "dbname={} user={} host={} port={}".format(
         dbname, args.user, args.host, args.port
@@ -757,7 +764,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--workload",
-        choices=["JOB", "STACK", "TPCH", "all"],
+        choices=["JOB", "STACK", "TPCH", "STATS", "all"],
         default="all",
     )
     parser.add_argument(

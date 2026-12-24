@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM postHistory as ph, posts as p, users as u, badges as b WHERE b.UserId = u.Id AND p.OwnerUserId = u.Id AND ph.UserId = u.Id AND ph.CreationDate>='2014-04-28 14:51:39'::timestamp AND ph.CreationDate<='2014-07-13 12:27:03'::timestamp;

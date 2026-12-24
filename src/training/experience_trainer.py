@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import pickle
 import random
 import statistics
 import tempfile
@@ -46,6 +47,7 @@ from optimization.action_vocabulary import (
     normalize_policy_state,
 )
 from optimization.actions import stable_state
+from optimization.state import TEMP_RELATION_SIZE_VARIANTS
 from optimization.decomposition_eligibility import workload_supports_decomposition
 from training.state_builder import (
     STATE_ABLATIONS,
@@ -87,6 +89,7 @@ class ReplayTarget:
     state_hash: str
     query_id: str
     action_costs_ms: dict[int, float]
+    request: dict[str, Any] | None = None
 
 
 def expand_legacy_checkpoint_tensors(
@@ -102,11 +105,10 @@ def load_model_checkpoint(
     hidden: int,
     device: torch.device,
 ) -> tuple[HACNetwork, dict[str, Any], Optional[dict[str, Any]]]:
-    model = HACNetwork(hidden=hidden).to(device)
     metadata: dict[str, Any] = {}
     optimizer_state = None
     if path is None:
-        return model, metadata, optimizer_state
+        return HACNetwork(hidden=hidden).to(device), metadata, optimizer_state
 
     try:
         # Online checkpoints are locally generated and include optimizer/RNG
@@ -131,6 +133,9 @@ def load_model_checkpoint(
         optimizer_state = payload.get("optimizer_state_dict")
     else:
         state_dict = payload
+    model = HACNetwork(
+        hidden=hidden, enhanced_variant=metadata.get("enhanced_variant")
+    ).to(device)
     state_dict, expanded = expand_legacy_checkpoint_tensors(model, state_dict)
     incompatible = model.load_state_dict(state_dict, strict=False)
     missing = [key for key in incompatible.missing_keys if not key.startswith("sched_")]
@@ -220,12 +225,14 @@ def _decision_rows(
     query_ids: Optional[Iterable[str]] = None,
     cutoff_ms: Optional[int] = None,
     policy_version: Optional[str] = None,
+    action_config_hash: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Expand compact execution rows into in-memory decision samples."""
     rows: list[dict[str, Any]] = []
     for execution in store.iter_executions(
         query_ids=query_ids,
         cutoff_ms=cutoff_ms,
+        **({"action_config_hash": action_config_hash} if action_config_hash else {}),
     ):
         round_events = {
             int(event.get("round") or 0): event
@@ -356,6 +363,7 @@ def collect_transitions(
     action_ablation: str = "none",
     state_ablation: str = "none",
     catalog: CatalogInfo | None = None,
+    include_temp_relation_sizes: bool = False,
 ) -> dict[str, list[Transition]]:
     rows = _decision_rows(
         store,
@@ -374,7 +382,10 @@ def collect_transitions(
             row["training_runtime_ms"] = medians[
                 (row["measurement_key"], row["downstream_signature"])
             ]
-    builder = ExecutionStateBuilder(workload, state_ablation, catalog=catalog)
+    builder = ExecutionStateBuilder(
+        workload, state_ablation, catalog=catalog,
+        include_temp_relation_sizes=include_temp_relation_sizes,
+    )
     prepared: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     sequential_counts: dict[tuple[str, str], int] = defaultdict(int)
     for row in rows:
@@ -462,6 +473,12 @@ def collect_replay_targets(
     action_ablation: str = "none",
     state_ablation: str = "none",
     catalog: CatalogInfo | None = None,
+    action_config_hash: Optional[str] = None,
+    include_adapt_stats: bool = False,
+    phases: Iterable[str] = PHASE_LEVEL,
+    separate_queries: bool = False,
+    include_predicate_distribution: bool = False,
+    include_temp_relation_sizes: bool = False,
 ) -> dict[str, list[ReplayTarget]]:
     """Build counterfactual actor targets from fixed runtime labels.
 
@@ -477,7 +494,10 @@ def collect_replay_targets(
     query_ids = sorted({str(query_id) for query_id in query_ids})
     if not query_ids:
         raise ValueError("runtime replay requires a nonempty training-query whitelist")
-    rows = _decision_rows(store, query_ids=query_ids, cutoff_ms=cutoff_ms)
+    rows = _decision_rows(
+        store, query_ids=query_ids, cutoff_ms=cutoff_ms,
+        action_config_hash=action_config_hash,
+    )
     first_episode_by_trajectory: dict[tuple[str, str], str] = {}
     deduplicated_rows: list[dict[str, Any]] = []
     for row in rows:
@@ -502,18 +522,20 @@ def collect_replay_targets(
     action_by_round: dict[tuple[str, int, str], int] = {}
     round_cost: dict[tuple[str, int], float] = {}
     rounds_by_episode: dict[str, list[int]] = defaultdict(list)
-    state_cache: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
+    state_cache: dict[tuple[str, str, str | None], tuple[dict[str, Any], str]] = {}
     dec_state_by_round: dict[tuple[str, int], str] = {}
 
     def state_entry(row: dict[str, Any]) -> tuple[dict[str, Any], str]:
         blob_hash = str(row["state_blob_hash"])
         phase = str(row["phase"])
-        cache_key = (phase, blob_hash)
+        query_id = str(row["query_id"]) if separate_queries else None
+        cache_key = (phase, blob_hash, query_id)
         if cache_key not in state_cache:
             state = row["state"]
+            identity = _replay_state_identity(phase, state)
             state_cache[cache_key] = (
                 state,
-                content_hash(_replay_state_identity(phase, state)),
+                content_hash(identity if query_id is None else (query_id, identity)),
             )
         return state_cache[cache_key]
 
@@ -692,8 +714,15 @@ def collect_replay_targets(
         if action_costs:
             groups.append({**info, "action_costs": action_costs})
 
-    builder = ExecutionStateBuilder(workload, state_ablation, catalog=catalog)
+    builder = ExecutionStateBuilder(
+        workload, state_ablation, catalog=catalog, include_adapt_stats=include_adapt_stats,
+        include_predicate_distribution=include_predicate_distribution,
+        include_temp_relation_sizes=include_temp_relation_sizes,
+    )
+    selected_phases = set(phases)
     for group in groups:
+        if group["phase"] not in selected_phases:
+            continue
         mask = group["mask"]
         action_costs = {
             action: cost
@@ -730,6 +759,7 @@ def collect_replay_targets(
                 state_hash=group["state_hash"],
                 query_id=group["query_id"],
                 action_costs_ms=action_costs,
+                request=state if separate_queries else None,
             )
         )
     return result
@@ -749,6 +779,7 @@ def collect_independent_action_targets(
     seed: int = 42,
     state_ablation: str = "none",
     catalog: CatalogInfo | None = None,
+    include_temp_relation_sizes: bool = False,
 ) -> dict[str, list[ReplayTarget]]:
     """Build train-only root-state priors from independent Action results.
 
@@ -834,7 +865,10 @@ def collect_independent_action_targets(
             )
         return float(statistics.median(estimates))
 
-    builder = ExecutionStateBuilder(workload, state_ablation, catalog=catalog)
+    builder = ExecutionStateBuilder(
+        workload, state_ablation, catalog=catalog,
+        include_temp_relation_sizes=include_temp_relation_sizes,
+    )
     for query_id in query_ids:
         pg_ms = max(postgres_cost(query_id), 1e-6)
         phase_costs: dict[str, dict[int, float]] = {
@@ -929,6 +963,7 @@ def collect_residual_split_prior_targets(
     action_ablation: str = "none",
     state_ablation: str = "none",
     catalog: CatalogInfo | None = None,
+    include_temp_relation_sizes: bool = False,
 ) -> list[ReplayTarget]:
     """Build train-only query-split priors for observed residual Dec states.
 
@@ -947,7 +982,10 @@ def collect_residual_split_prior_targets(
         for row in reversed(_decision_rows(store, query_ids=query_ids))
         if row["phase"] == "dec" and int(row["round_index"]) > 0
     ]
-    builder = ExecutionStateBuilder(workload, state_ablation, catalog=catalog)
+    builder = ExecutionStateBuilder(
+        workload, state_ablation, catalog=catalog,
+        include_temp_relation_sizes=include_temp_relation_sizes,
+    )
     seen: set[tuple[str, str]] = set()
     targets: list[ReplayTarget] = []
     for row in rows:
@@ -1178,8 +1216,15 @@ def replay_policy_update(
     action_cost_temperature: Optional[float] = None,
     action_cost_regression: bool = False,
     balance_classes: Optional[bool] = None,
+    detach_query_encoder: bool = False,
+    cost_sensitive: bool = False,
+    query_losses: Optional[dict[str, list[float]]] = None,
 ) -> float:
-    """Fit an actor head to the best fixed runtime label per semantic state."""
+    """Fit an actor head to the best fixed runtime label per semantic state.
+
+    ``query_losses`` (optional) collects the unweighted per-target loss of the
+    last epoch by query id; it only reads the computed losses.
+    """
     level = canonical_phase(level)
     if not targets or epochs <= 0:
         return 0.0
@@ -1187,22 +1232,28 @@ def replay_policy_update(
         raise ValueError(
             "action cost regression and soft cost targets are mutually exclusive"
         )
-    sample_weights = _balanced_replay_weights(
-        targets,
-        importance_power=importance_power,
-        # Dec is a dense binary decision and benefits from class balancing.
-        # Enum and Adapt have sparse, workload-specific wins; balancing their
-        # rare actions would make a handful of local improvements dominate the
-        # PostgreSQL-safe default class.
-        balance_classes=(
-            level == "dec" if balance_classes is None else balance_classes
-        ),
-        balance_scopes=(
-            level == "dec"
-            if balance_classes is None
-            else balance_classes and level == "dec"
-        ),
-    )
+    if cost_sensitive:
+        # Exploration option: weight states by the runtime at stake instead of
+        # class balancing, so the few expensive queries that dominate the
+        # sum-runtime objective of a heavy-tailed workload dominate the fit.
+        sample_weights = _cost_sensitive_weights(targets)
+    else:
+        sample_weights = _balanced_replay_weights(
+            targets,
+            importance_power=importance_power,
+            # Dec is a dense binary decision and benefits from class balancing.
+            # Enum and Adapt have sparse, workload-specific wins; balancing their
+            # rare actions would make a handful of local improvements dominate the
+            # PostgreSQL-safe default class.
+            balance_classes=(
+                level == "dec" if balance_classes is None else balance_classes
+            ),
+            balance_scopes=(
+                level == "dec"
+                if balance_classes is None
+                else balance_classes and level == "dec"
+            ),
+        )
     model.train()
     total_loss = 0.0
     updates = 0
@@ -1215,7 +1266,8 @@ def replay_policy_update(
                 targets,
                 indices,
                 device,
-                detach_shared=train_private_trunk,
+                detach_shared=train_private_trunk
+                or (detach_query_encoder and level == "dec"),
             )
             if freeze_encoder and not train_private_trunk:
                 hidden = hidden.detach()
@@ -1288,6 +1340,9 @@ def replay_policy_update(
             else:
                 losses = F.cross_entropy(logits, labels, reduction="none")
             loss = (losses * weights).sum() / weights.sum().clamp_min(1e-6)
+            if query_losses is not None and _epoch == epochs - 1:
+                for index, value in zip(indices, losses.detach().cpu().tolist()):
+                    query_losses.setdefault(targets[index].query_id, []).append(float(value))
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1374,6 +1429,167 @@ def joint_dec_prior_update(
         totals["root_cost_regression"] += float(root_loss.item())
         totals["residual_split"] += float(residual_loss.item())
     return {key: value / epochs for key, value in totals.items()}
+
+
+def diagnose_replay_risk(
+    model: HACNetwork,
+    targets: list[ReplayTarget],
+    level: str,
+    device: torch.device,
+    *,
+    batch_size: int = 256,
+    decisions: Optional[dict[str, tuple[float, int]]] = None,
+) -> dict[str, float]:
+    """Runtime at risk of the current policy per query (no parameter update).
+
+    For each target, the policy's probabilities over the measured valid actions
+    (renormalized) give the expected runtime above the best measured action:
+    ``sum_a p(a) * (cost(a) - min cost)``.  A query's risk is the largest value
+    over its targets of this level (the root decision carries the full stake;
+    later states repeat part of it, so summing would double count).
+    ``decisions`` (optional) receives, per query, the stake and the greedy action
+    (argmax over valid actions, as deterministic inference) of its largest-stake state.
+    """
+    level = canonical_phase(level)
+    risk: dict[str, float] = {}
+    if not targets:
+        return risk
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, len(targets), batch_size):
+            indices = np.arange(start, min(start + batch_size, len(targets)))
+            hidden = model.encode_batch(targets, indices, device)
+            if level == "dec":
+                logits = model.dec_actor(hidden)
+            elif level == "sched":
+                logits = model.sched_actor(model.sched_features(hidden))
+            elif level == "enum":
+                logits = model.enum_actor(hidden)
+            else:
+                logits = model.adapt_actor(hidden)
+            for row, index in enumerate(indices):
+                target = targets[index]
+                measured = {
+                    action: float(cost)
+                    for action, cost in target.action_costs_ms.items()
+                    if 0 <= action < logits.shape[-1] and target.mask[action] > 0.0
+                }
+                if len(measured) < 2:
+                    value = 0.0
+                else:
+                    actions = sorted(measured)
+                    probs = torch.softmax(logits[row, actions], dim=-1).cpu().tolist()
+                    best = min(measured.values())
+                    value = sum(p * (measured[a] - best) for p, a in zip(probs, actions))
+                risk[target.query_id] = max(risk.get(target.query_id, 0.0), value)
+                if decisions is not None:
+                    stake = max(measured.values()) - min(measured.values()) if measured else 0.0
+                    if target.query_id not in decisions or stake > decisions[target.query_id][0]:
+                        valid = torch.from_numpy(np.asarray(target.mask[: logits.shape[-1]] > 0.0))
+                        masked = logits[row].masked_fill(~valid.to(logits.device), float("-inf"))
+                        decisions[target.query_id] = (stake, int(masked.argmax().item()))
+    return risk
+
+
+def cached_collector(collect, path: Optional[Path]):
+    """Wrap ``collect(ids)`` with a per-query target cache stored at ``path``.
+
+    A past query's experience no longer changes once it is in the history, so its
+    replay targets are built once and reused by later diagnoses; only queries not
+    in the cache are built.  Without ``path`` the collector is returned unchanged.
+    """
+    if path is None:
+        return collect
+
+    def wrapped(query_ids):
+        cache: dict[str, dict[str, list[ReplayTarget]]] = (
+            pickle.loads(path.read_bytes()) if path.is_file() else {}
+        )
+        missing = [q for q in query_ids if q not in cache]
+        if missing:
+            for q in missing:
+                cache[q] = {}
+            for phase, targets in collect(missing).items():
+                for target in targets:
+                    cache.setdefault(target.query_id, {}).setdefault(phase, []).append(target)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_bytes(pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL))
+            os.replace(temporary, path)
+        result: dict[str, list[ReplayTarget]] = {phase: [] for phase in PHASE_LEVEL}
+        for q in query_ids:
+            for phase, targets in cache.get(q, {}).items():
+                result[phase].extend(targets)
+        return result
+
+    return wrapped
+
+
+def diagnose_queries(
+    model: HACNetwork,
+    collect,
+    query_ids: list[str],
+    device: torch.device,
+    *,
+    batch_size: int = 256,
+    stakes: Optional[dict[str, float]] = None,
+    top: Optional[int] = None,
+    chunk: int = 64,
+) -> tuple[dict[str, dict[str, float]], int]:
+    """Runtime at risk (and greedy root action) per query; optionally stake-bounded.
+
+    ``collect(ids)`` builds the replay targets of ``ids`` by phase.  With ``stakes``
+    and ``top``, queries are diagnosed in decreasing stake, ``chunk`` at a time, and
+    the scan stops once the next query's stake is below the ``top``-th largest risk
+    found so far: a query's risk never exceeds its stake, so no skipped query can
+    enter the ``top`` riskiest.  Returns the diagnosis and the number considered.
+    """
+    if stakes is not None and top:
+        order = sorted(query_ids, key=lambda q: (-float(stakes.get(q, 0.0)), q))
+        batches = [order[i:i + chunk] for i in range(0, len(order), chunk)]
+    else:
+        batches = [query_ids]
+    diagnosis: dict[str, dict[str, float]] = {}
+    considered = 0
+    for batch in batches:
+        if stakes is not None and top and considered:
+            risks = sorted((v["risk_ms"] for v in diagnosis.values()), reverse=True)
+            threshold = risks[top - 1] if len(risks) >= top else 0.0
+            if float(stakes.get(batch[0], 0.0)) < threshold:
+                break
+        considered += len(batch)
+        if not batch:
+            continue
+        found: dict[str, dict[str, float]] = {}
+        for phase, targets in collect(batch).items():
+            decisions: dict[str, tuple[float, int]] = {}
+            for query_id, value in diagnose_replay_risk(
+                model, targets, PHASE_LEVEL[phase], device,
+                batch_size=batch_size, decisions=decisions,
+            ).items():
+                found.setdefault(query_id, {})[phase] = value
+            for query_id, (_, action) in decisions.items():
+                found[query_id][f"{phase}_action"] = action
+        for query_id, phases in found.items():
+            diagnosis[query_id] = {**phases, "risk_ms": max(
+                v for k, v in phases.items() if not k.endswith("_action"))}
+    return diagnosis, considered
+
+
+def _cost_sensitive_weights(targets: list[ReplayTarget]) -> np.ndarray:
+    """Weight each state by the runtime at stake (mean regret of the non-best actions)."""
+    stakes = []
+    for target in targets:
+        costs = sorted(
+            float(cost)
+            for action, cost in target.action_costs_ms.items()
+            if action < len(target.mask) and target.mask[action] > 0.0
+        )
+        stakes.append(max(statistics.mean(costs[1:]) - costs[0], 0.0) if len(costs) > 1 else 0.0)
+    weights = np.asarray(stakes, dtype=np.float32)
+    mean = float(weights.mean()) if len(weights) else 0.0
+    if mean <= 0.0:
+        return np.ones(len(targets), dtype=np.float32)
+    return np.maximum(weights / mean, 1e-3).astype(np.float32)
 
 
 def _balanced_replay_weights(
@@ -1642,6 +1858,15 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--freeze-shared-encoder",
+        action="store_true",
+        help=(
+            "keep the shared query-graph encoder fixed in this update; Dec "
+            "still trains its private trunk and heads (other stages already "
+            "detach the shared encoder)"
+        ),
+    )
+    parser.add_argument(
         "--source-policy-version",
         help="only train on decisions generated by this policy version",
     )
@@ -1711,6 +1936,31 @@ def main() -> int:
     parser.add_argument("--replay-epochs", type=int, default=16)
     parser.add_argument("--dec-replay-epochs", type=int)
     parser.add_argument("--sched-replay-epochs", type=int)
+    parser.add_argument("--replay-cost-sensitive", action="store_true")
+    parser.add_argument(
+        "--query-loss-output",
+        type=Path,
+        help="write the mean last-epoch replay loss per query id (JSON)",
+    )
+    parser.add_argument(
+        "--diagnose-output",
+        type=Path,
+        help="only diagnose: write the current policy's runtime at risk per query id "
+        "and phase (JSON) for the replay queries, then exit without training or a "
+        "checkpoint",
+    )
+    parser.add_argument(
+        "--diagnose-stakes",
+        type=Path,
+        help="JSON {query_id: runtime at stake}; with --diagnose-top, diagnose in "
+        "decreasing stake and stop once no remaining query can enter the top",
+    )
+    parser.add_argument("--diagnose-top", type=int)
+    parser.add_argument(
+        "--diagnose-cache",
+        type=Path,
+        help="pickle of replay targets per query reused across diagnoses of one stream",
+    )
     parser.add_argument("--enum-replay-epochs", type=int)
     parser.add_argument("--adapt-replay-epochs", type=int)
     parser.add_argument("--replay-batch-size", type=int, default=64)
@@ -1968,6 +2218,8 @@ def main() -> int:
             sched_alpha=args.initial_sched_alpha,
             action_bias=args.initial_action_bias,
         )
+    # Train on exactly the states the runtime builds for this variant.
+    temp_relation_sizes = model.enhanced_variant in TEMP_RELATION_SIZE_VARIANTS
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-5)
     optimizer_state_restored = False
     if optimizer_state is not None:
@@ -1986,6 +2238,9 @@ def main() -> int:
     ppo_diagnostics: dict[str, dict[str, Any]] = {phase: {} for phase in PHASE_LEVEL}
     counts = {phase: 0 for phase in PHASE_LEVEL}
     replay_losses = {phase: 0.0 for phase in PHASE_LEVEL}
+    query_losses: Optional[dict[str, list[float]]] = (
+        {} if args.query_loss_output is not None else None
+    )
     replay_counts = {phase: 0 for phase in PHASE_LEVEL}
     replay_action_counts: dict[str, dict[str, int]] = {
         phase: {} for phase in PHASE_LEVEL
@@ -2016,6 +2271,7 @@ def main() -> int:
                     action_ablation=args.action_ablation,
                     state_ablation=args.state_ablation,
                     catalog=catalog,
+                    include_temp_relation_sizes=temp_relation_sizes,
                 )
                 for phase, transitions in buffers.items():
                     counts[phase] = len(transitions)
@@ -2033,6 +2289,7 @@ def main() -> int:
                         lam=args.lambda_gae,
                         freeze_encoder=(phase in FROZEN_REPLAY_ENCODER_PHASES),
                         diagnostics=ppo_diagnostics[phase],
+                        detach_query_encoder=args.freeze_shared_encoder,
                     )
             if args.replay_only and not (
                 runtime_replay_enabled or independent_prior_enabled
@@ -2041,17 +2298,36 @@ def main() -> int:
                     "--replay-only requires runtime replay or independent priors"
                 )
             if runtime_replay_enabled:
-                replay_targets = collect_replay_targets(
-                    store,
-                    workload=args.workload,
-                    cutoff_ms=cutoff_ms,
-                    reward_scale_ms=args.reward_scale_ms,
-                    query_ids=args.replay_query_id,
-                    minimum_samples=args.replay_minimum_samples,
-                    action_ablation=args.action_ablation,
-                    state_ablation=args.state_ablation,
-                    catalog=catalog,
-                )
+                def collect(query_ids):
+                    return collect_replay_targets(
+                        store,
+                        workload=args.workload,
+                        cutoff_ms=cutoff_ms,
+                        reward_scale_ms=args.reward_scale_ms,
+                        query_ids=query_ids,
+                        minimum_samples=args.replay_minimum_samples,
+                        action_ablation=args.action_ablation,
+                        state_ablation=args.state_ablation,
+                        catalog=catalog,
+                        include_temp_relation_sizes=temp_relation_sizes,
+                    )
+
+                if args.diagnose_output is not None:
+                    stakes = (
+                        json.loads(args.diagnose_stakes.read_text())
+                        if args.diagnose_stakes is not None else None
+                    )
+                    diagnosis, considered = diagnose_queries(
+                        model, cached_collector(collect, args.diagnose_cache),
+                        list(args.replay_query_id), device,
+                        batch_size=max(args.replay_batch_size, 256),
+                        stakes=stakes, top=args.diagnose_top,
+                    )
+                    args.diagnose_output.write_text(json.dumps(diagnosis, sort_keys=True))
+                    print(f"diagnosed {len(diagnosis)} queries "
+                          f"({considered}/{len(args.replay_query_id)} considered)", flush=True)
+                    return 0
+                replay_targets = collect(args.replay_query_id)
                 for phase, targets in replay_targets.items():
                     phase_epochs = int(phase_replay_epochs[phase])
                     replay_counts[phase] = len(targets)
@@ -2075,6 +2351,9 @@ def main() -> int:
                         batch_size=args.replay_batch_size,
                         importance_power=phase_replay_importance_power[phase],
                         freeze_encoder=(phase in FROZEN_REPLAY_ENCODER_PHASES),
+                        detach_query_encoder=args.freeze_shared_encoder,
+                        cost_sensitive=(args.replay_cost_sensitive and phase in {"dec", "sched"}),
+                        query_losses=query_losses,
                         sched_cost_temperature=(args.sched_replay_temperature),
                         action_cost_temperature=(
                             args.replay_action_cost_temperature or None
@@ -2113,6 +2392,7 @@ def main() -> int:
                     seed=args.seed,
                     state_ablation=args.state_ablation,
                     catalog=catalog,
+                    include_temp_relation_sizes=temp_relation_sizes,
                 )
                 for phase, targets in independent_targets.items():
                     phase_prior_epochs = int(independent_phase_epochs[phase])
@@ -2141,6 +2421,7 @@ def main() -> int:
                         freeze_encoder=(
                             phase in FROZEN_INDEPENDENT_PRIOR_ENCODER_PHASES
                         ),
+                        detach_query_encoder=args.freeze_shared_encoder,
                         sched_cost_temperature=(args.sched_replay_temperature),
                         action_cost_temperature=(
                             args.independent_prior_temperature or None
@@ -2158,6 +2439,7 @@ def main() -> int:
                         action_ablation=args.action_ablation,
                         state_ablation=args.state_ablation,
                         catalog=catalog,
+                        include_temp_relation_sizes=temp_relation_sizes,
                     )
                     residual_split_prior_count = len(residual_targets)
                     if not residual_targets:
@@ -2246,6 +2528,7 @@ def main() -> int:
                 "target_action_counts": replay_action_counts,
                 "losses": replay_losses,
                 "encoder_frozen_heads": sorted(FROZEN_REPLAY_ENCODER_PHASES),
+                "shared_encoder_frozen": bool(args.freeze_shared_encoder),
             },
             "independent_action_prior": {
                 "enabled": independent_prior_enabled,
@@ -2318,6 +2601,16 @@ def main() -> int:
             }
         )
 
+    if args.query_loss_output is not None:
+        args.query_loss_output.write_text(
+            json.dumps(
+                {
+                    query_id: sum(values) / len(values)
+                    for query_id, values in sorted((query_losses or {}).items())
+                },
+                sort_keys=True,
+            )
+        )
     print(
         json.dumps(
             {

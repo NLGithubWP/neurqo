@@ -1,0 +1,1 @@
+SELECT COUNT(*) FROM comments as c, votes as v, users as u WHERE u.Id = c.UserId AND u.Id = v.UserId AND c.CreationDate>='2012-06-18 20:50:34'::timestamp AND c.CreationDate<='2014-04-13 17:39:13'::timestamp AND u.CreationDate<='2013-02-22 15:17:54'::timestamp AND u.UpVotes=0 AND v.BountyAmount<=50;

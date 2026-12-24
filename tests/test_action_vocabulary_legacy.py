@@ -14,3 +14,12 @@ def test_legacy_native_search_has_canonical_breadth() -> None:
     )
     assert action["enum_action"] == "native"
     assert action["enum_k"] == 1
+
+
+def test_round_without_enum_state_keeps_null_enum_action() -> None:
+    action = normalize_policy_action(
+        {"dec_action": "apply", "sched_alpha": 0.5, "enum_action": None, "enum_k": None}
+    )
+    assert action["dec_action"] == "apply"
+    assert action["enum_action"] is None
+    assert action["enum_k"] is None

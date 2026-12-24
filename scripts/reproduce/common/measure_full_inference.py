@@ -175,7 +175,7 @@ def measure_fastgres(args: argparse.Namespace) -> list[dict]:
     finally:
         connection.close()
 
-    dbname = {"JOB": "imdb_ori", "STACK": "so", "TPCH": "tpch"}[workload]
+    dbname = {"JOB": "imdb_ori", "STACK": "so", "TPCH": "tpch", "STATS": "enhanced_stats"}[workload]
     connection_string = (
         f"dbname={dbname} user={args.user} host={args.host} port={args.port}"
     )
@@ -596,11 +596,14 @@ def output_path(args: argparse.Namespace) -> Path:
 
 
 def main() -> None:
+    global RESULT_ROOT
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--method", choices=("fastgres", "tonic", "genjoin", "autosteer"), required=True
     )
-    parser.add_argument("--workload", choices=("JOB", "STACK", "TPCH"), required=True)
+    parser.add_argument("--workload", choices=("JOB", "STACK", "TPCH", "STATS"), required=True)
+    # STATS (TKDE) baselines live under results/benchmark/temp_baseline_reproduction
+    parser.add_argument("--result-root", type=Path, default=RESULT_ROOT)
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=15432)
@@ -608,6 +611,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
     args.output_root = args.output_root.resolve()
+    RESULT_ROOT = args.result_root.resolve()
 
     if args.method in {"genjoin", "autosteer"} and args.workload != "TPCH":
         parser.error(f"{args.method} is measured here only for TPC-H")

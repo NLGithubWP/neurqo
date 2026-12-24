@@ -247,7 +247,8 @@ def normalize_policy_action(
         "low_label",
     ):
         normalized.pop(legacy_key, None)
-    if "enum_action" in normalized:
+    # The kernel trace writes enum_action=null for rounds without an Enum state.
+    if normalized.get("enum_action") is not None:
         enum_action = normalized["enum_action"]
         normalized["enum_k"] = (
             1
