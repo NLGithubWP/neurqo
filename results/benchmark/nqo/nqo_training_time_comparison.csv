@@ -1,0 +1,8 @@
+system,dataset,protocol,data_collection_min,model_update_min,training_time_min,training_time_h,evidence
+NQO,JOB,base_query,29.640,,162.396,2.707,measured_nqo_learning_time_plus_shared_action_prior
+NQO,JOB,leave_one_out,29.640,,167.081,2.785,measured_nqo_learning_time_plus_shared_action_prior
+NQO,JOB,random,29.640,,162.976,2.716,measured_nqo_learning_time_plus_shared_action_prior
+NQO,STACK,base_query,32.321,,253.784,4.230,measured_nqo_learning_time_plus_shared_action_prior
+NQO,STACK,leave_one_out,32.321,,249.793,4.163,measured_nqo_learning_time_plus_shared_action_prior
+NQO,STACK,random,32.321,,243.621,4.060,measured_nqo_learning_time_plus_shared_action_prior
+NQO,TPCH,random,,,18.476,0.308,measured_nqo_learning_time_terminal
